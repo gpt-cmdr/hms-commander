@@ -19,6 +19,8 @@ MCP queries are bounded informational subagent tasks; heavier work uses public P
 | `hms-ras-integration` | shared skill | `.claude/skills/hms-ras-integration/SKILL.md` |
 | `hms-commander` | shared skill | `.claude/skills/hms-commander/SKILL.md` |
 | `hms-commander-contributing` | shared skill | `.claude/skills/hms-commander-contributing/SKILL.md` |
+| `taudem-fast` | shared skill (copy of gpt-cmdr/TauDEM-fast) | `.claude/skills/taudem-fast/SKILL.md` |
+| `taudem-fast-validation` | shared skill (copy of gpt-cmdr/TauDEM-fast) | `.claude/skills/taudem-fast-validation/SKILL.md` |
 | `hms_execute_runs` | skill | `.claude/skills/hms_execute_runs/SKILL.md` |
 | `hms_parse_basin-models` | skill | `.claude/skills/hms_parse_basin-models/SKILL.md` |
 | `hms_update_met-models` | skill | `.claude/skills/hms_update_met-models/SKILL.md` |
@@ -29,6 +31,8 @@ MCP queries are bounded informational subagent tasks; heavier work uses public P
 | `hms_investigate_internals` | skill | `.claude/skills/hms_investigate_internals/SKILL.md` |
 | `hms_query_docs` | skill | `.claude/skills/hms_query_docs/SKILL.md` |
 | `hms_manage_versions` | skill | `.claude/skills/hms_manage_versions/SKILL.md` |
+
+The two `taudem-fast` skills are identical copies of the canonical files in gpt-cmdr/TauDEM-fast; change them there first. They are exposed to Codex through the bridge but are not in the portable plugin (`.claude/plugin/package.json`): the canonical `taudem-fast` skill links to its sibling file, which the plugin contract rejects.
 
 ## Review and Standards Skills
 
