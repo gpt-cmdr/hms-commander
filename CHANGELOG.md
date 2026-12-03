@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **taudem-fast installs with hms-commander.** On Windows x64 and Linux x86_64,
+  `pip install hms-commander` installs the
+  [`taudem-fast`](https://pypi.org/project/taudem-fast/) package
+  (`taudem-fast>=0.1.1,<0.2`), which carries the release executable, so
+  `HmsTauDEM`'s default `engine="auto"` runs on taudem-fast with no download or
+  `PATH` setup. It is found after `taudem_fast_path`, `TAUDEM_FAST_EXE` and
+  `search_paths` and before `PATH`, from the package's install record; the GPL
+  package is never imported. The source is reported as `"taudem-fast package"`.
+
 ## [0.6.0] - 2026-12-03
 
 ### Changed

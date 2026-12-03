@@ -42,17 +42,13 @@ Additional packages:
 
 ### Terrain Preprocessing (TauDEM)
 
-`HmsTauDEM` runs external TauDEM programs; HMS Commander does not install them.
-Install **taudem-fast**, the default engine for the tools it ports (pitremove,
-d8flowdir, aread8, threshold, streamnet, dinfflowdir, areadinf). It runs each
-tool in one multithreaded process and needs no MPI:
-
-1. Download the Windows x64 ZIP or Linux x64 tarball and `SHA256SUMS` from
-   [TauDEM-fast releases](https://github.com/gpt-cmdr/TauDEM-fast/releases).
-2. Check the archive: `Get-FileHash -Algorithm SHA256 <archive>` in PowerShell,
-   or `sha256sum -c SHA256SUMS --ignore-missing` on Linux.
-3. Extract it, then put the folder on `PATH` or set `TAUDEM_FAST_EXE` to the
-   executable or its folder. `taudem-fast --version` confirms the install.
+`HmsTauDEM` runs external TauDEM programs. **taudem-fast**, the default engine
+for the tools it ports (pitremove, d8flowdir, aread8, threshold, streamnet,
+dinfflowdir, areadinf), installs with hms-commander on Windows x64 and Linux
+x86_64 ([`taudem-fast` on PyPI](https://pypi.org/project/taudem-fast/)). It runs
+each tool in one multithreaded process and needs no MPI or `PATH` setup. On
+other platforms, build it from [TauDEM-fast](https://github.com/gpt-cmdr/TauDEM-fast)
+and put it on `PATH` or set `TAUDEM_FAST_EXE`.
 
 Install C++ [TauDEM 5](https://hydrology.usu.edu/taudem/) as well for the steps
 taudem-fast does not port, such as MoveOutletsToStreams, GridNet and

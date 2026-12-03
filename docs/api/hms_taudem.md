@@ -23,8 +23,8 @@ runs on C++ TauDEM. `engine="taudem"` uses C++ TauDEM for every step.
 falls back. The `TAUDEM_ENGINE` environment variable sets the default engine.
 
 taudem-fast is found through the `taudem_fast_path` argument (file or folder),
-then the `TAUDEM_FAST_EXE` environment variable, then `search_paths`, then
-`PATH`. Each step result records `engine` and `engine_reason`, and the
+then the `TAUDEM_FAST_EXE` environment variable, then `search_paths`, then the
+installed `taudem-fast` package, then `PATH`. Each step result records `engine` and `engine_reason`, and the
 manifest's `environment` records `engines`, `engine_reasons` and the
 taudem-fast path, source and version. The INFO log names the engine of each
 step.
@@ -56,14 +56,13 @@ result = HmsTauDEM.run_standard_delineation(
 
 ### Install taudem-fast
 
-Download the Windows x64 ZIP or Linux x64 (static musl) tarball and
-`SHA256SUMS` from [TauDEM-fast releases](https://github.com/gpt-cmdr/TauDEM-fast/releases).
-Check the archive with `Get-FileHash -Algorithm SHA256 <archive>` (PowerShell)
-or `sha256sum -c SHA256SUMS --ignore-missing` (Linux), extract it, and put the
-folder on `PATH` or set `TAUDEM_FAST_EXE` to the executable or its folder.
-`taudem-fast --version` confirms the install. HMS Commander does not install
-taudem-fast or C++ TauDEM; both are GPL-3 programs that run as separate
-processes.
+On Windows x64 and Linux x86_64, `pip install hms-commander` also installs the
+[`taudem-fast`](https://pypi.org/project/taudem-fast/) package, which carries the
+release executable; `HmsTauDEM` finds it with no `PATH` setup. On other
+platforms, build it from [TauDEM-fast](https://github.com/gpt-cmdr/TauDEM-fast)
+and put it on `PATH` or set `TAUDEM_FAST_EXE`. HMS Commander does not install
+C++ TauDEM. Both engines are GPL-3 programs that run as separate processes;
+the `taudem-fast` package is located from its install record, never imported.
 
 ::: hms_commander.HmsTauDEM
     options:
