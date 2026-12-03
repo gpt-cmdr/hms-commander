@@ -30,12 +30,17 @@ Use the installed public APIs and canonical schemas rather than copied parser lo
 | Controls/run setup/execution | Run specialist and `hms_execute_runs`, with explicit execution scope |
 | Results/DSS | Results/DSS specialist and public HmsResults/HmsDss APIs; optional dependencies only when needed |
 | GIS/archive/export | `hms-cloud-native-gis` skill; current hms2cng contracts |
+| Terrain preprocessing/delineation | Public `HmsTauDEM`, `HmsTerrain` and `HmsBasinBuilder` APIs; taudem-fast by default (below) |
 | HMS-to-RAS | `hms-ras-integration` skill; load RAS guidance for RAS operations |
 | Suspected Commander or MCP defect, feature gap, or contribution | `hms-commander-contributing` skill; protect the user's task first |
 
 Use native specialists/workers available in the harness. Claude roles are thin adapters; Codex does not assume Claude Task syntax. Give workers a focused question, project root, versions, allowed actions, and bounded output. Assign exclusive files for concurrent edits and preserve other workers' changes. Delegate when useful; small Python tasks can be handled directly.
 
 Named repository roles and specialist skills are optional accelerators. A portable package includes only its selected workflows. If a named helper is absent, use the installed public Python API with the same authorization and dependency limits, or report the missing runtime capability. Do not assume a tool or role exists because it appears in a routing table.
+
+## Terrain preprocessing
+
+Run TauDEM through `HmsTauDEM` (`run_standard_delineation` or the per-tool wrappers), not ad hoc commands. Its default `engine="auto"` runs pitremove, d8flowdir, aread8, threshold, streamnet, dinfflowdir and areadinf on taudem-fast (`gpt-cmdr/TauDEM-fast`, Rust, one process, no MPI) when found through `taudem_fast_path`, `TAUDEM_FAST_EXE`, `search_paths` or `PATH`. It matches C++ TauDEM's outputs for those tools and is much faster, so prefer it. Outlet-restricted calls (`streamnet -o`, `aread8 -o`) and tools it does not port, such as moveoutletstostrm, gridnet, peukerdouglas, dropanalysis or d8hdisttostrm, run on C++ TauDEM; the standard delineation therefore needs both. Before running, check `HmsTauDEM.validate_environment(...)["engines"]`. If taudem-fast is missing, tell the user how to install it: download the platform archive and `SHA256SUMS` from the GitHub release, check the hash, extract, then put it on `PATH` or set `TAUDEM_FAST_EXE`. Install nothing without agreement. Report each step's `engine` from the manifest.
 
 ## MCP boundary
 

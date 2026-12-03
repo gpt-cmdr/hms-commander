@@ -40,6 +40,25 @@ Additional packages:
   build it from source. See [Native DSS Backend](../user_guide/dss_native_backend.md).
   Java stays the default.)
 
+### Terrain Preprocessing (TauDEM)
+
+`HmsTauDEM` runs external TauDEM programs; HMS Commander does not install them.
+Install **taudem-fast**, the default engine for the tools it ports (pitremove,
+d8flowdir, aread8, threshold, streamnet, dinfflowdir, areadinf). It runs each
+tool in one multithreaded process and needs no MPI:
+
+1. Download the Windows x64 ZIP or Linux x64 tarball and `SHA256SUMS` from
+   [TauDEM-fast releases](https://github.com/gpt-cmdr/TauDEM-fast/releases).
+2. Check the archive: `Get-FileHash -Algorithm SHA256 <archive>` in PowerShell,
+   or `sha256sum -c SHA256SUMS --ignore-missing` on Linux.
+3. Extract it, then put the folder on `PATH` or set `TAUDEM_FAST_EXE` to the
+   executable or its folder. `taudem-fast --version` confirms the install.
+
+Install C++ [TauDEM 5](https://hydrology.usu.edu/taudem/) as well for the steps
+taudem-fast does not port, such as MoveOutletsToStreams, GridNet and
+outlet-restricted StreamNet. MS-MPI is optional. See [HmsTauDEM](../api/hms_taudem.md)
+for engine selection.
+
 ## Installing from Source
 
 For the latest development version:
