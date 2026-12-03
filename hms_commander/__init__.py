@@ -47,7 +47,7 @@ Usage:
     peaks = HmsResults.get_peak_flows("results.dss")
 """
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 __author__ = "CLB Engineering Corporation"
 
 # Core project management
