@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`HmsTauDEM` runs the ported TauDEM tools on taudem-fast by default.**
+  - Every step chooses an engine. With `engine="auto"` (the default, or the
+    `TAUDEM_ENGINE` environment variable), a step runs on
+    [taudem-fast](https://github.com/gpt-cmdr/TauDEM-fast) when the binary is found
+    and supports the tool and its options. Otherwise it runs on C++ TauDEM.
+    `engine="taudem"` keeps the previous all-C++ behavior; `engine="taudem-fast"`
+    fails a step taudem-fast cannot run.
+  - taudem-fast is found through `taudem_fast_path`, `TAUDEM_FAST_EXE`,
+    `search_paths` or `PATH` (`HmsTauDEM.find_taudem_fast`). It needs no MPI. On
+    taudem-fast, an outlet-free `streamnet` gets `--emulate-ranks mpi_processes`
+    for the C++ link numbering.
+  - In `run_standard_delineation`, PitRemove, D8FlowDir, AreaD8 and Threshold run
+    on taudem-fast. MoveOutletsToStreams, StreamNet with outlets and GridNet stay
+    on C++ TauDEM. Step results add `engine` and `engine_reason`.
+    `validate_environment` adds `engines`, `engine_reasons` and the taudem-fast
+    path, source and version. It requires `mpiexec` only for C++ steps.
+  - New helpers: `normalize_engine`, `find_taudem_fast`, `taudem_fast_version`,
+    `taudem_fast_unsupported` and `resolve_engine`.
+  - On the Logan test DEM, `auto` and all-C++ runs wrote identical rasters and
+    StreamNet tables. `tests/test_taudem_fast_parity.py` repeats the comparison when
+    `TAUDEM_PARITY_DEM` is set.
+
 ### ⚠️ Breaking changes
 
 - **hms-commander now requires Python 3.11.5 or later** (`requires-python = ">=3.11.5"`).

@@ -99,7 +99,9 @@ See [CHANGELOG.md](CHANGELOG.md) for complete migration guide.
 The repo now includes a full Spring Creek benchmark path for:
 
 - gauge-first study packaging and report/data-gap regeneration
-- direct TauDEM preprocessing and delineation manifests
+- direct TauDEM preprocessing and delineation manifests, running the ported tools on
+  [taudem-fast](https://github.com/gpt-cmdr/TauDEM-fast) by default and the rest on C++
+  TauDEM ([engine selection](docs/api/hms_taudem.md))
 - watershed verification and boundary handoff selection
 - TauDEM-to-HMS basin/scaffold assembly with SQLite geometry
 - clone-first HEC-HMS parser-of-record round-trip validation

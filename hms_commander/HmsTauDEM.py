@@ -11,6 +11,26 @@ durable orchestration artifacts:
 
 The implementation intentionally avoids GIS-heavy preprocessing or verification
 logic. It focuses on executing TauDEM steps against prepared inputs.
+
+Engines
+-------
+Each step runs on one of two engines, chosen per tool:
+
+- ``taudem-fast`` (https://github.com/gpt-cmdr/TauDEM-fast), a Rust port of
+  ``pitremove``, ``d8flowdir``, ``aread8``, ``threshold``, ``streamnet``,
+  ``dinfflowdir`` and ``areadinf``. It runs in one process without MPI and
+  matches TauDEM's outputs for those tools. It does not support every option:
+  ``aread8 -o``/``-wg``, ``areadinf -o``, ``d8flowdir -sfdr`` and ``streamnet -o``
+  are not ported.
+- ``taudem``, the C++ TauDEM 5 command-line tools, optionally under ``mpiexec``.
+
+With ``engine="auto"`` (the default), a step runs on ``taudem-fast`` when the
+binary is found and supports the tool and every option passed to it. Otherwise
+it runs on C++ TauDEM. ``engine="taudem"`` always uses C++ TauDEM.
+``engine="taudem-fast"`` requires taudem-fast and fails a step it cannot run,
+without falling back. Set ``TAUDEM_ENGINE`` to change the default and
+``TAUDEM_FAST_EXE`` to point at the binary (or its folder). Every step records
+the engine that ran it and the reason.
 """
 
 from __future__ import annotations
@@ -20,6 +40,7 @@ import json
 import shutil
 import subprocess
 from datetime import datetime, timezone
+from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
@@ -57,6 +78,227 @@ class HmsTauDEM:
         "moveoutletstostrm",
         "streamnet",
     )
+
+    ENGINE_AUTO = "auto"
+    ENGINE_TAUDEM = "taudem"
+    ENGINE_TAUDEM_FAST = "taudem-fast"
+    ENGINES: Tuple[str, ...] = (ENGINE_AUTO, ENGINE_TAUDEM, ENGINE_TAUDEM_FAST)
+    TAUDEM_ENGINE_ENV_VAR = "TAUDEM_ENGINE"
+    TAUDEM_FAST_ENV_VAR = "TAUDEM_FAST_EXE"
+    TAUDEM_FAST_NAMES: Tuple[str, ...] = ("taudem-fast", "taudem-fast.exe")
+    # Tools ported to taudem-fast v0.1.0 and the options each accepts (from its CLI parser).
+    # A tool or option missing here runs on C++ TauDEM.
+    TAUDEM_FAST_TOOLS: Mapping[str, frozenset] = {
+        "pitremove": frozenset({"-z", "-fel", "-4", "-4way", "-depmask"}),
+        "d8flowdir": frozenset({"-fel", "-p", "-sd8"}),
+        "aread8": frozenset({"-p", "-ad8", "-nc", "--ad8-nc", "--exact-area"}),
+        "threshold": frozenset({"-ssa", "-src", "-thresh", "-mask"}),
+        "streamnet": frozenset(
+            {"-fel", "-p", "-ad8", "-src", "-ord", "-tree", "-coord", "-net", "-w", "-sw", "--emulate-ranks"}
+        ),
+        "dinfflowdir": frozenset({"-fel", "-ang", "-slp"}),
+        "areadinf": frozenset({"-ang", "-sca", "-wg", "-nc", "--sca-nc"}),
+    }
+    TAUDEM_FAST_COMMON_OPTIONS: frozenset = frozenset(
+        {"--profile-json", "--mode", "--max-memory", "--tile-size", "--scratch-dir"}
+    )
+    _ENGINE_ALIASES: Mapping[str, str] = {
+        "auto": ENGINE_AUTO,
+        "taudem": ENGINE_TAUDEM,
+        "cpp": ENGINE_TAUDEM,
+        "c++": ENGINE_TAUDEM,
+        "taudem-fast": ENGINE_TAUDEM_FAST,
+        "taudem_fast": ENGINE_TAUDEM_FAST,
+        "fast": ENGINE_TAUDEM_FAST,
+    }
+    # Options the standard delineation passes, used to plan engines before running.
+    _STANDARD_STEP_OPTIONS: Mapping[str, Tuple[str, ...]] = {
+        "streamnet": ("-o",),
+    }
+
+    @staticmethod
+    @log_call
+    def normalize_engine(engine: Optional[str] = None) -> str:
+        """Return the canonical engine name.
+
+        ``None`` reads ``TAUDEM_ENGINE`` and defaults to ``"auto"``. Accepted
+        values are ``"auto"``, ``"taudem"`` (C++ TauDEM; alias ``"cpp"``) and
+        ``"taudem-fast"`` (aliases ``"taudem_fast"``, ``"fast"``).
+        """
+        source = "engine"
+        if engine is None:
+            engine = os.environ.get(HmsTauDEM.TAUDEM_ENGINE_ENV_VAR) or HmsTauDEM.ENGINE_AUTO
+            source = HmsTauDEM.TAUDEM_ENGINE_ENV_VAR
+        key = str(engine).strip().lower()
+        if key not in HmsTauDEM._ENGINE_ALIASES:
+            raise ValueError(
+                f"{source}={engine!r} is not a TauDEM engine; use one of {', '.join(HmsTauDEM.ENGINES)}"
+            )
+        return HmsTauDEM._ENGINE_ALIASES[key]
+
+    @staticmethod
+    def _resolve_taudem_fast(
+        taudem_fast_path: Optional[Union[str, Path]] = None,
+        search_paths: Optional[Sequence[Union[str, Path]]] = None,
+    ) -> Tuple[Optional[Path], str]:
+        """Locate taudem-fast; return ``(path or None, source or reason)``."""
+
+        def in_folder(folder: Path) -> Optional[Path]:
+            for name in HmsTauDEM.TAUDEM_FAST_NAMES:
+                candidate = folder / name
+                if candidate.is_file():
+                    return candidate.resolve()
+            return None
+
+        for value, source in (
+            (taudem_fast_path, "taudem_fast_path"),
+            (os.environ.get(HmsTauDEM.TAUDEM_FAST_ENV_VAR), HmsTauDEM.TAUDEM_FAST_ENV_VAR),
+        ):
+            if not value:
+                continue
+            path = Path(value).expanduser()
+            found = path.resolve() if path.is_file() else in_folder(path) if path.is_dir() else None
+            if found is None:
+                # A named location that does not hold the binary is reported, not skipped silently.
+                return None, f"{source} does not name a taudem-fast executable: {path}"
+            return found, source
+
+        for item in search_paths or ():
+            folder = Path(item)
+            found = in_folder(folder.parent if folder.is_file() else folder)
+            if found is not None:
+                return found, "search_paths"
+
+        which_match = HmsTauDEM._which_taudem_fast()
+        if which_match is not None:
+            return which_match, "PATH"
+        return None, "taudem-fast not found on PATH or via TAUDEM_FAST_EXE"
+
+    @staticmethod
+    def _which_taudem_fast() -> Optional[Path]:
+        """Find taudem-fast on PATH."""
+        for name in HmsTauDEM.TAUDEM_FAST_NAMES:
+            match = shutil.which(name)
+            if match:
+                return Path(match).resolve()
+        return None
+
+    @staticmethod
+    @log_call
+    def find_taudem_fast(
+        taudem_fast_path: Optional[Union[str, Path]] = None,
+        search_paths: Optional[Sequence[Union[str, Path]]] = None,
+    ) -> Optional[Path]:
+        """Find the taudem-fast executable.
+
+        Search order: ``taudem_fast_path`` (file or folder), then the
+        ``TAUDEM_FAST_EXE`` environment variable (file or folder), then
+        ``search_paths``, then ``PATH``. A named location that does not hold the
+        binary returns ``None`` and is not followed by the later locations.
+        """
+        path, _source = HmsTauDEM._resolve_taudem_fast(taudem_fast_path, search_paths)
+        return path
+
+    @staticmethod
+    @log_call
+    def taudem_fast_version(executable: Union[str, Path]) -> Optional[str]:
+        """Return ``taudem-fast --version`` output (for example ``"taudem-fast 0.1.0"``), or ``None``."""
+        return HmsTauDEM._cached_version(str(Path(executable).resolve()))
+
+    @staticmethod
+    @lru_cache(maxsize=16)
+    def _cached_version(executable: str) -> Optional[str]:
+        try:
+            process = subprocess.run(
+                [executable, "--version"], capture_output=True, text=True, timeout=60, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        text = (process.stdout or "").strip()
+        return text.splitlines()[0] if process.returncode == 0 and text else None
+
+    @staticmethod
+    def _option_flags(args: Sequence[Union[str, Path, int, float]]) -> List[str]:
+        """Return the option tokens in a TauDEM argument list (numbers are values, not options)."""
+        flags: List[str] = []
+        for arg in args:
+            if isinstance(arg, Path) or not isinstance(arg, str) or not arg.startswith("-"):
+                continue
+            try:
+                float(arg)
+            except ValueError:
+                flags.append(arg)
+        return flags
+
+    @staticmethod
+    @log_call
+    def taudem_fast_unsupported(
+        tool_name: str, args: Sequence[Union[str, Path, int, float]] = ()
+    ) -> Optional[str]:
+        """Return why taudem-fast cannot run a tool with these arguments, or ``None`` if it can."""
+        tool = str(tool_name).lower()
+        supported = HmsTauDEM.TAUDEM_FAST_TOOLS.get(tool)
+        if supported is None:
+            return f"'{tool}' is not ported to taudem-fast"
+        unsupported = [
+            flag
+            for flag in HmsTauDEM._option_flags(args)
+            if flag not in supported and flag not in HmsTauDEM.TAUDEM_FAST_COMMON_OPTIONS
+        ]
+        if unsupported:
+            return f"taudem-fast {tool} does not support {', '.join(unsupported)}"
+        return None
+
+    @staticmethod
+    @log_call
+    def resolve_engine(
+        tool_name: str,
+        args: Sequence[Union[str, Path, int, float]] = (),
+        *,
+        engine: Optional[str] = None,
+        taudem_fast_path: Optional[Union[str, Path]] = None,
+        search_paths: Optional[Sequence[Union[str, Path]]] = None,
+    ) -> Dict[str, Any]:
+        """Choose the engine for one TauDEM tool call.
+
+        Returns a dict with ``tool``, ``requested_engine``, ``engine`` (the engine
+        that will run: ``"taudem-fast"`` or ``"taudem"``), ``reason``,
+        ``taudem_fast_path`` and ``error``. ``error`` is set only when
+        ``engine="taudem-fast"`` was requested and the call cannot run on it.
+        """
+        requested = HmsTauDEM.normalize_engine(engine)
+        tool = str(tool_name).lower()
+        selection: Dict[str, Any] = {
+            "tool": tool,
+            "requested_engine": requested,
+            "engine": HmsTauDEM.ENGINE_TAUDEM,
+            "reason": "engine='taudem' requested",
+            "taudem_fast_path": None,
+            "error": None,
+        }
+        if requested == HmsTauDEM.ENGINE_TAUDEM:
+            return selection
+        unsupported = HmsTauDEM.taudem_fast_unsupported(tool, args)
+        fast_path, fast_source = (None, "")
+        if unsupported is None:
+            fast_path, fast_source = HmsTauDEM._resolve_taudem_fast(taudem_fast_path, search_paths)
+        if unsupported is None and fast_path is not None:
+            selection.update(
+                engine=HmsTauDEM.ENGINE_TAUDEM_FAST,
+                reason=f"taudem-fast found via {fast_source}",
+                taudem_fast_path=str(fast_path),
+            )
+            return selection
+        why = unsupported or fast_source
+        if requested == HmsTauDEM.ENGINE_TAUDEM_FAST:
+            selection.update(
+                engine=HmsTauDEM.ENGINE_TAUDEM_FAST,
+                reason=why,
+                error=f"engine='taudem-fast' cannot run '{tool}': {why}",
+            )
+            return selection
+        selection["reason"] = f"C++ TauDEM fallback: {why}"
+        return selection
 
     @staticmethod
     def _utc_now() -> str:
@@ -195,26 +437,83 @@ class HmsTauDEM:
         required_tools: Optional[Sequence[str]] = None,
         search_paths: Optional[Sequence[Union[str, Path]]] = None,
         mpi_processes: Optional[int] = None,
+        *,
+        engine: Optional[str] = None,
+        taudem_fast_path: Optional[Union[str, Path]] = None,
+        tool_options: Optional[Mapping[str, Sequence[str]]] = None,
     ) -> Dict[str, Any]:
-        """Validate TauDEM tool discovery for the requested workflow."""
+        """Validate TauDEM tool discovery for the requested workflow.
+
+        Each tool is planned on an engine (see ``resolve_engine``). ``tools``
+        maps a tool to the executable that will run it: taudem-fast for tools it
+        runs, the C++ executable otherwise. ``mpiexec`` is required only when
+        ``mpi_processes`` is set and at least one tool runs on C++ TauDEM.
+        ``tool_options`` lists options a tool will be called with (for example
+        ``{"streamnet": ["-o"]}``) so the plan matches the run.
+        """
         tools = list(required_tools or HmsTauDEM.STANDARD_STEP_ORDER)
-        if mpi_processes is not None and mpi_processes >= 1:
-            tools.append("mpiexec")
+        requested = HmsTauDEM.normalize_engine(engine)
 
         resolved_tools: Dict[str, Optional[Path]] = {}
+        engines: Dict[str, Optional[str]] = {}
+        engine_reasons: Dict[str, str] = {}
         missing_tools: List[str] = []
         for tool in tools:
-            executable = HmsTauDEM.find_executable(tool, search_paths=search_paths)
+            if str(tool).lower() == "mpiexec":
+                executable = HmsTauDEM.find_executable(tool, search_paths=search_paths)
+                resolved_tools[tool] = executable
+                if executable is None:
+                    missing_tools.append(tool)
+                continue
+            selection = HmsTauDEM.resolve_engine(
+                tool,
+                (tool_options or {}).get(str(tool).lower(), ()),
+                engine=requested,
+                taudem_fast_path=taudem_fast_path,
+                search_paths=search_paths,
+            )
+            engine_reasons[tool] = selection["error"] or selection["reason"]
+            if selection["error"]:
+                engines[tool] = None
+                resolved_tools[tool] = None
+                missing_tools.append(tool)
+                continue
+            engines[tool] = selection["engine"]
+            if selection["engine"] == HmsTauDEM.ENGINE_TAUDEM_FAST:
+                executable = Path(selection["taudem_fast_path"])
+            else:
+                executable = HmsTauDEM.find_executable(tool, search_paths=search_paths)
             resolved_tools[tool] = executable
             if executable is None:
                 missing_tools.append(tool)
 
+        if (
+            mpi_processes is not None
+            and mpi_processes >= 1
+            and "mpiexec" not in resolved_tools
+            and any(value == HmsTauDEM.ENGINE_TAUDEM for value in engines.values())
+        ):
+            tools.append("mpiexec")
+            executable = HmsTauDEM.find_executable("mpiexec", search_paths=search_paths)
+            resolved_tools["mpiexec"] = executable
+            if executable is None:
+                missing_tools.append("mpiexec")
+
+        fast_path, fast_source = HmsTauDEM._resolve_taudem_fast(taudem_fast_path, search_paths)
         return {
             "available": not missing_tools,
             "required_tools": tools,
             "search_paths": [str(path) for path in HmsTauDEM._candidate_search_paths(search_paths)],
             "tools": {tool: str(path) if path else None for tool, path in resolved_tools.items()},
             "missing_tools": missing_tools,
+            "requested_engine": requested,
+            "engines": engines,
+            "engine_reasons": engine_reasons,
+            "taudem_fast": {
+                "path": str(fast_path) if fast_path else None,
+                "source": fast_source,
+                "version": HmsTauDEM.taudem_fast_version(fast_path) if fast_path else None,
+            },
         }
 
     @staticmethod
@@ -337,17 +636,46 @@ class HmsTauDEM:
         mpi_processes: Optional[int] = None,
         mpiexec_path: Optional[Union[str, Path]] = None,
         env: Optional[Mapping[str, str]] = None,
+        engine: Optional[str] = None,
+        taudem_fast_path: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Any]:
-        """Execute one TauDEM step and capture logs plus machine-readable status."""
+        """Execute one TauDEM step and capture logs plus machine-readable status.
+
+        The step runs on the engine chosen by ``resolve_engine``. An explicit
+        ``executable_path`` is a C++ TauDEM executable and is honored unless
+        ``engine="taudem-fast"``. On taudem-fast, ``mpi_processes`` launches no
+        MPI; ``streamnet`` receives ``--emulate-ranks mpi_processes`` so link
+        numbering matches ``mpiexec -n mpi_processes streamnet``.
+        """
         run_root = Path(run_root)
         logs_dir = run_root / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
         stdout_path = logs_dir / f"{step_name}.stdout.log"
         stderr_path = logs_dir / f"{step_name}.stderr.log"
 
-        executable = Path(executable_path).resolve() if executable_path else HmsTauDEM.find_executable(step_name, search_paths=search_paths)
-        if executable is None:
-            step_result = {
+        requested_engine = HmsTauDEM.normalize_engine(engine)
+        if executable_path and requested_engine == HmsTauDEM.ENGINE_AUTO:
+            selection = {
+                "engine": HmsTauDEM.ENGINE_TAUDEM,
+                "reason": "explicit executable_path",
+                "error": None,
+                "taudem_fast_path": None,
+            }
+        else:
+            selection = HmsTauDEM.resolve_engine(
+                step_name,
+                args,
+                engine=requested_engine,
+                taudem_fast_path=taudem_fast_path,
+                search_paths=search_paths,
+            )
+        selected_engine = selection["engine"]
+        engine_fields = {"engine": selected_engine, "engine_reason": selection["error"] or selection["reason"]}
+
+        def early_failure(error_message: str) -> Dict[str, Any]:
+            stdout_path.write_text("", encoding="utf-8")
+            stderr_path.write_text(error_message + "\n", encoding="utf-8")
+            return {
                 "step": step_name,
                 "tool": step_name,
                 "status": "failed",
@@ -360,13 +688,43 @@ class HmsTauDEM:
                 "stderr_log": str(stderr_path),
                 "outputs": {name: str(Path(path)) for name, path in (expected_outputs or {}).items()},
                 "missing_outputs": list((expected_outputs or {}).keys()),
-                "error": f"Executable not found for step '{step_name}'.",
+                "error": error_message,
+                **engine_fields,
             }
-            stdout_path.write_text("", encoding="utf-8")
-            stderr_path.write_text(step_result["error"] + "\n", encoding="utf-8")
-            return step_result
+
+        if selection["error"]:
+            logger.error("TauDEM %s: %s", step_name, selection["error"])
+            return early_failure(selection["error"])
 
         command: List[str] = []
+        if selected_engine == HmsTauDEM.ENGINE_TAUDEM_FAST:
+            command.extend([selection["taudem_fast_path"], str(step_name).lower()])
+            command.extend(str(arg) for arg in args)
+            if (
+                str(step_name).lower() == "streamnet"
+                and mpi_processes is not None
+                and mpi_processes >= 1
+                and "--emulate-ranks" not in command
+            ):
+                command.extend(["--emulate-ranks", str(max(int(mpi_processes), 1))])
+            logger.info("TauDEM %s: taudem-fast (%s)", step_name, selection["reason"])
+            return HmsTauDEM._execute(
+                step_name,
+                command,
+                run_root=run_root,
+                stdout_path=stdout_path,
+                stderr_path=stderr_path,
+                expected_outputs=expected_outputs,
+                timeout=timeout,
+                search_paths=search_paths,
+                env=env,
+                engine_fields=engine_fields,
+            )
+
+        executable = Path(executable_path).resolve() if executable_path else HmsTauDEM.find_executable(step_name, search_paths=search_paths)
+        if executable is None:
+            return early_failure(f"Executable not found for step '{step_name}'.")
+
         if mpi_processes is not None and mpi_processes >= 1:
             mpi_executable = (
                 Path(mpiexec_path).resolve()
@@ -374,29 +732,40 @@ class HmsTauDEM:
                 else HmsTauDEM.find_executable("mpiexec", search_paths=search_paths)
             )
             if mpi_executable is None:
-                error_message = "MPI execution requested but mpiexec could not be found."
-                stdout_path.write_text("", encoding="utf-8")
-                stderr_path.write_text(error_message + "\n", encoding="utf-8")
-                return {
-                    "step": step_name,
-                    "tool": step_name,
-                    "status": "failed",
-                    "started_at": HmsTauDEM._utc_now(),
-                    "finished_at": HmsTauDEM._utc_now(),
-                    "duration_seconds": 0.0,
-                    "exit_code": None,
-                    "command": [],
-                    "stdout_log": str(stdout_path),
-                    "stderr_log": str(stderr_path),
-                    "outputs": {name: str(Path(path)) for name, path in (expected_outputs or {}).items()},
-                    "missing_outputs": list((expected_outputs or {}).keys()),
-                    "error": error_message,
-                }
+                return early_failure("MPI execution requested but mpiexec could not be found.")
             command.extend([str(mpi_executable), "-n", str(max(int(mpi_processes), 1))])
 
         command.append(str(executable))
         command.extend(str(arg) for arg in args)
+        logger.info("TauDEM %s: C++ TauDEM (%s)", step_name, selection["reason"])
+        return HmsTauDEM._execute(
+            step_name,
+            command,
+            run_root=run_root,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
+            expected_outputs=expected_outputs,
+            timeout=timeout,
+            search_paths=search_paths,
+            env=env,
+            engine_fields=engine_fields,
+        )
 
+    @staticmethod
+    def _execute(
+        step_name: str,
+        command: List[str],
+        *,
+        run_root: Path,
+        stdout_path: Path,
+        stderr_path: Path,
+        expected_outputs: Optional[Mapping[str, Union[str, Path]]],
+        timeout: int,
+        search_paths: Optional[Sequence[Union[str, Path]]],
+        env: Optional[Mapping[str, str]],
+        engine_fields: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """Run one prepared TauDEM command and return its machine-readable step result."""
         started_at = datetime.now(timezone.utc)
         runtime_env = HmsTauDEM._runtime_env(search_paths=search_paths, env=env)
 
@@ -434,6 +803,7 @@ class HmsTauDEM:
                 "outputs": {name: str(Path(path)) for name, path in (expected_outputs or {}).items()},
                 "missing_outputs": list((expected_outputs or {}).keys()),
                 "error": f"Timed out after {timeout} seconds.",
+                **engine_fields,
             }
         except Exception as exc:  # pragma: no cover - defensive only
             stderr_path.write_text(str(exc) + "\n", encoding="utf-8")
@@ -453,6 +823,7 @@ class HmsTauDEM:
                 "outputs": {name: str(Path(path)) for name, path in (expected_outputs or {}).items()},
                 "missing_outputs": list((expected_outputs or {}).keys()),
                 "error": str(exc),
+                **engine_fields,
             }
 
         finished_at = datetime.now(timezone.utc)
@@ -479,6 +850,7 @@ class HmsTauDEM:
             "outputs": {name: str(path) for name, path in output_paths.items()},
             "missing_outputs": missing_outputs,
             "error": error,
+            **engine_fields,
         }
 
     @staticmethod
@@ -669,8 +1041,22 @@ class HmsTauDEM:
         mpi_processes: Optional[int] = None,
         mpiexec_path: Optional[Union[str, Path]] = None,
         env: Optional[Mapping[str, str]] = None,
+        engine: Optional[str] = None,
+        taudem_fast_path: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Any]:
-        """Run the standard TauDEM delineation sequence against prepared inputs."""
+        """Run the standard TauDEM delineation sequence against prepared inputs.
+
+        The sequence is PitRemove, D8FlowDir, AreaD8, Threshold,
+        MoveOutletsToStreams, StreamNet (with the snapped outlets) and, if
+        requested, GridNet. With ``engine="auto"`` (the default, or
+        ``TAUDEM_ENGINE``), PitRemove, D8FlowDir, AreaD8 and Threshold run on
+        taudem-fast when it is found; MoveOutletsToStreams, StreamNet with
+        outlets (``-o``) and GridNet run on C++ TauDEM, which taudem-fast does
+        not replace for these calls. ``engine="taudem"`` runs every step on C++
+        TauDEM. ``engine="taudem-fast"`` fails at environment validation,
+        because this sequence needs C++ steps. The manifest records the engine
+        of every step under ``environment.engines`` and ``steps[].engine``.
+        """
         dem_path = Path(dem_path)
         outlet_path = Path(outlet_path)
         workspace = HmsTauDEM.create_workspace(workspace_root, run_name=run_name)
@@ -686,6 +1072,9 @@ class HmsTauDEM:
             required_tools=required_tools,
             search_paths=search_paths,
             mpi_processes=mpi_processes,
+            engine=engine,
+            taudem_fast_path=taudem_fast_path,
+            tool_options=HmsTauDEM._STANDARD_STEP_OPTIONS,
         )
 
         step_results: List[Dict[str, Any]] = []
@@ -712,6 +1101,7 @@ class HmsTauDEM:
                     "threshold": threshold_value,
                     "include_gridnet": include_gridnet,
                     "max_move_distance": max_move_distance,
+                    "engine": environment["requested_engine"],
                 },
                 "environment": environment,
                 "status": status,
@@ -746,7 +1136,13 @@ class HmsTauDEM:
                 "stderr_log": None,
                 "outputs": {},
                 "missing_outputs": list(environment["missing_tools"]),
-                "error": "Missing required TauDEM tools.",
+                "error": "Missing required TauDEM tools: "
+                + "; ".join(
+                    f"{tool} ({environment['engine_reasons'][tool]})"
+                    if tool in environment["engine_reasons"]
+                    else tool
+                    for tool in environment["missing_tools"]
+                ),
             }
             step_results.append(failure_step)
             manifest, report = persist()
@@ -769,6 +1165,8 @@ class HmsTauDEM:
             "mpi_processes": mpi_processes,
             "mpiexec_path": mpiexec_path,
             "env": env,
+            "engine": environment["requested_engine"],
+            "taudem_fast_path": taudem_fast_path,
         }
 
         step_results.append(HmsTauDEM.pitremove(dem_path, output_paths["fel"], **common_kwargs))
