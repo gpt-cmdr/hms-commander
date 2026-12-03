@@ -41,7 +41,7 @@ import shutil
 import subprocess
 from datetime import datetime, timezone
 from functools import lru_cache
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import PackageNotFoundError, distribution, version
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -169,10 +169,33 @@ class HmsTauDEM:
             if found is not None:
                 return found, "search_paths"
 
+        installed = HmsTauDEM._installed_taudem_fast()
+        if installed is not None:
+            return installed, "taudem-fast package"
+
         which_match = HmsTauDEM._which_taudem_fast()
         if which_match is not None:
             return which_match, "PATH"
-        return None, "taudem-fast not found on PATH or via TAUDEM_FAST_EXE"
+        return None, "taudem-fast not found (taudem-fast package, PATH or TAUDEM_FAST_EXE)"
+
+    @staticmethod
+    def _installed_taudem_fast() -> Optional[Path]:
+        """Find the executable installed by the ``taudem-fast`` PyPI package.
+
+        The package is a dependency on Windows x64 and Linux x86_64. It is located from its
+        install record; nothing from the GPL package is imported, and the executable only
+        runs as a separate process.
+        """
+        try:
+            files = distribution("taudem-fast").files or []
+        except PackageNotFoundError:
+            return None
+        for record in files:
+            if record.name in HmsTauDEM.TAUDEM_FAST_NAMES:
+                path = Path(record.locate())
+                if path.is_file():
+                    return path.resolve()
+        return None
 
     @staticmethod
     def _which_taudem_fast() -> Optional[Path]:
@@ -193,7 +216,8 @@ class HmsTauDEM:
 
         Search order: ``taudem_fast_path`` (file or folder), then the
         ``TAUDEM_FAST_EXE`` environment variable (file or folder), then
-        ``search_paths``, then ``PATH``. A named location that does not hold the
+        ``search_paths``, then the installed ``taudem-fast`` package (a
+        dependency on Windows x64 and Linux x86_64), then ``PATH``. A named location that does not hold the
         binary returns ``None`` and is not followed by the later locations.
         """
         path, _source = HmsTauDEM._resolve_taudem_fast(taudem_fast_path, search_paths)

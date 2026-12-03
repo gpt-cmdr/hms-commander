@@ -41,6 +41,9 @@ dependencies = [
     "pathlib",
     "tqdm",
     "requests",
+    # taudem-fast (Rust TauDEM) is HmsTauDEM's default engine. Its wheels carry the
+    # executable for Windows x64 and Linux x86_64 only; elsewhere C++ TauDEM runs.
+    'taudem-fast>=0.1.1,<0.2; (platform_system == "Windows" and platform_machine == "AMD64") or (platform_system == "Linux" and platform_machine == "x86_64")',
 ]
 
 [project.optional-dependencies]

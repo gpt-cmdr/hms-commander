@@ -17,6 +17,7 @@ def _no_installed_taudem_fast(monkeypatch):
     """Keep a taudem-fast installed on this machine out of the fake-tool tests."""
     monkeypatch.delenv(HmsTauDEM.TAUDEM_FAST_ENV_VAR, raising=False)
     monkeypatch.delenv(HmsTauDEM.TAUDEM_ENGINE_ENV_VAR, raising=False)
+    monkeypatch.setattr(HmsTauDEM, "_installed_taudem_fast", staticmethod(lambda: None))
     monkeypatch.setattr(HmsTauDEM, "_which_taudem_fast", staticmethod(lambda: None))
 
 
@@ -380,6 +381,54 @@ def test_find_taudem_fast_search_order(tmp_path, monkeypatch):
     assert HmsTauDEM.find_taudem_fast(search_paths=[search_dir]) is None
     selection = HmsTauDEM.resolve_engine("pitremove", search_paths=[search_dir])
     assert selection["engine"] == "taudem" and "TAUDEM_FAST_EXE does not name" in selection["reason"]
+
+
+def test_installed_package_follows_search_paths_and_precedes_path(tmp_path, monkeypatch):
+    package_exe = tmp_path / "pkg" / "taudem-fast.exe"
+    path_exe = tmp_path / "path" / "taudem-fast.exe"
+    search_dir = tmp_path / "search"
+    for exe in (package_exe, path_exe, search_dir / "taudem-fast.exe"):
+        exe.parent.mkdir()
+        exe.write_bytes(b"")
+    monkeypatch.setattr(HmsTauDEM, "_installed_taudem_fast", staticmethod(lambda: package_exe.resolve()))
+    monkeypatch.setattr(HmsTauDEM, "_which_taudem_fast", staticmethod(lambda: path_exe.resolve()))
+
+    assert HmsTauDEM._resolve_taudem_fast(None, [search_dir]) == (
+        (search_dir / "taudem-fast.exe").resolve(), "search_paths")
+    assert HmsTauDEM._resolve_taudem_fast(None, None) == (package_exe.resolve(), "taudem-fast package")
+    monkeypatch.setattr(HmsTauDEM, "_installed_taudem_fast", staticmethod(lambda: None))
+    assert HmsTauDEM._resolve_taudem_fast(None, None) == (path_exe.resolve(), "PATH")
+
+
+def test_installed_package_is_located_from_its_record_without_import(tmp_path, monkeypatch):
+    import sys
+
+    module = sys.modules[HmsTauDEM.__module__]
+
+    exe = tmp_path / "Scripts" / "taudem-fast.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"")
+
+    class Record:
+        def __init__(self, path):
+            self.name, self._path = path.name, path
+
+        def locate(self):
+            return self._path
+
+    class Dist:
+        files = [Record(tmp_path / "taudem_fast" / "__init__.py"), Record(exe)]
+
+    monkeypatch.undo()  # drop the autouse stub so the real lookup runs
+    monkeypatch.setattr(module, "distribution", lambda name: Dist() if name == "taudem-fast" else None)
+    assert HmsTauDEM._installed_taudem_fast() == exe.resolve()
+    assert "taudem_fast" not in sys.modules
+
+    def missing(name):
+        raise module.PackageNotFoundError(name)
+
+    monkeypatch.setattr(module, "distribution", missing)
+    assert HmsTauDEM._installed_taudem_fast() is None
 
 
 def test_standard_delineation_runs_ported_steps_on_taudem_fast(tmp_path):
