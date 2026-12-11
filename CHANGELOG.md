@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `HmsBasinBuilder` wrote `Muskingum Steps: 5` in every reach, whatever the travel time or
+  compute interval. At 5 minutes, a reach with K above about 1 hour then had a negative
+  routing coefficient, and HEC-HMS 4.13 reported negative reach flows for the Spring Creek
+  example. Steps are now `K / interval`, limited to the 1 to 100 that HEC-HMS accepts. A
+  warning names any reach that the limit leaves outside the non-negative range.
+  `write_basin_scaffold` and `bootstrap_taudem_project` accept `time_interval_minutes`, and
+  `bootstrap_taudem_atlas14_project` passes its own.
+
 ## [0.6.1] - 2026-12-03
 
 ### Changed

@@ -270,6 +270,18 @@ def test_bootstrap_taudem_project_registers_real_hms_blocks(
     assert "Spring Creek TauDEM Control" in project.control_df["name"].tolist()
     assert "Spring Creek TauDEM Run" in project.run_df["name"].tolist()
 
+    interval = project.control_df.set_index("name").loc[
+        "Spring Creek TauDEM Control", "time_interval_minutes"
+    ]
+    basin_content = paths["basin"].read_text(encoding="utf-8")
+    for k_hours, steps in zip(
+        re.findall(r"Muskingum K: (.+)", basin_content),
+        re.findall(r"Muskingum Steps: (.+)", basin_content),
+    ):
+        assert int(steps) == HmsBasinBuilder._muskingum_steps(
+            "reach", float(k_hours), 0.2, interval
+        )
+
 
 @pytest.mark.requires_gis
 def test_bootstrap_taudem_atlas14_project_writes_compute_ready_met_and_control(
@@ -382,3 +394,55 @@ def test_bootstrap_taudem_atlas14_project_converts_manual_metric_depths_to_inche
     assert atlas14_report["atlas14"]["depths_inches"] == pytest.approx(depths_inches)
     assert "     Depth: 0.861" in met_content
     assert "     Depth: 21.8694" not in met_content
+
+
+def _muskingum_coefficients(k_hours, x, steps, interval_minutes):
+    k = k_hours * 60.0 / steps
+    denominator = 2.0 * k * (1.0 - x) + interval_minutes
+    return (
+        (interval_minutes - 2.0 * k * x) / denominator,
+        (interval_minutes + 2.0 * k * x) / denominator,
+        (2.0 * k * (1.0 - x) - interval_minutes) / denominator,
+    )
+
+
+@pytest.mark.parametrize("interval_minutes", [1, 5, 15, 60])
+def test_muskingum_steps_keep_routing_coefficients_non_negative(interval_minutes, caplog):
+    for k_hours in (1.0, 1.04, 2.5, 4.0):
+        steps = HmsBasinBuilder._muskingum_steps("R_1", k_hours, 0.2, interval_minutes)
+        assert 1 <= steps <= 100
+        assert min(_muskingum_coefficients(k_hours, 0.2, steps, interval_minutes)) >= 0.0
+    assert "Muskingum" not in caplog.text
+
+
+@pytest.mark.parametrize("k_hours, interval_minutes, steps", [(12.0, 1, 100), (1.0, 120, 1)])
+def test_muskingum_steps_warn_when_hms_limit_prevents_stability(
+    k_hours, interval_minutes, steps, caplog
+):
+    assert HmsBasinBuilder._muskingum_steps("R_9", k_hours, 0.2, interval_minutes) == steps
+    assert "Reach R_9" in caplog.text
+
+
+@pytest.mark.requires_gis
+@pytest.mark.parametrize("interval_minutes", [5, 15])
+def test_write_basin_scaffold_sets_steps_from_interval(
+    spring_creek_taudem_fixture_root, tmp_path, interval_minutes
+):
+    spec = HmsBasinBuilder.build_taudem_hms_spec(spring_creek_taudem_fixture_root)
+    basin = HmsBasinBuilder.write_basin_scaffold(
+        spec, tmp_path / "spring.basin", "Spring", time_interval_minutes=interval_minutes
+    )
+    content = basin.read_text(encoding="utf-8")
+    ks = [float(v) for v in re.findall(r"Muskingum K: (.+)", content)]
+    steps = [int(v) for v in re.findall(r"Muskingum Steps: (.+)", content)]
+
+    assert len(ks) == len(steps) == 60
+    for k_hours, n in zip(ks, steps):
+        assert min(_muskingum_coefficients(k_hours, 0.2, n, interval_minutes)) >= 0.0
+
+
+def test_write_basin_scaffold_rejects_non_positive_interval(tmp_path):
+    with pytest.raises(ValueError, match="time_interval_minutes"):
+        HmsBasinBuilder.write_basin_scaffold(
+            {}, tmp_path / "x.basin", "X", time_interval_minutes=0
+        )

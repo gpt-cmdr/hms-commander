@@ -1364,6 +1364,29 @@ class HmsBasinBuilder:
         return HmsBasinBuilder._write_text(control_path, "\n".join(lines))
 
     @staticmethod
+    def _muskingum_steps(
+        reach_name: str, k_hours: float, x: float, time_interval_minutes: float
+    ) -> int:
+        """Choose ``Muskingum Steps`` (subreaches) for a compute interval.
+
+        The routing coefficients are non-negative when the interval ``dt`` satisfies
+        ``2*K*x/n <= dt <= 2*K*(1 - x)/n``. The target ``n = K/dt`` is inside that
+        range for ``x <= 0.5``. HEC-HMS accepts 1 to 100 subreaches, so a warning
+        is logged when the limit leaves the reach outside the range.
+        """
+        k_minutes = k_hours * 60.0
+        steps = min(max(round(k_minutes / time_interval_minutes), 1), 100)
+        shortest = 2.0 * k_minutes * x / steps
+        longest = 2.0 * k_minutes * (1.0 - x) / steps
+        if not shortest <= time_interval_minutes <= longest:
+            logger.warning(
+                f"Reach {reach_name}: Muskingum K={k_hours} hr, x={x} with {steps} steps "
+                f"needs a compute interval of {shortest:.1f} to {longest:.1f} min; at "
+                f"{time_interval_minutes:g} min the routed flow can be negative"
+            )
+        return steps
+
+    @staticmethod
     @log_call
     def write_basin_scaffold(
         spec: Mapping[str, Any],
@@ -1371,8 +1394,17 @@ class HmsBasinBuilder:
         basin_name: str,
         hms_version_profile: str = "4.13",
         terminal_node_mode: str = "sink",
+        time_interval_minutes: float = 5,
     ) -> Path:
-        """Write an HMS 4.13-style basin scaffold from a TauDEM HMS spec."""
+        """Write an HMS 4.13-style basin scaffold from a TauDEM HMS spec.
+
+        Set ``time_interval_minutes`` to the control specification's time interval.
+        It sets the number of Muskingum subreaches in each reach; the basin file
+        does not store it. After changing the control interval, write the scaffold
+        again or review ``Muskingum Steps``.
+        """
+        if time_interval_minutes <= 0:
+            raise ValueError("time_interval_minutes must be positive")
         HmsBasinBuilder._validate_supported_hms_profile(hms_version_profile)
         terminal_mode = HmsBasinBuilder._validate_terminal_node_mode(terminal_node_mode)
 
@@ -1442,6 +1474,7 @@ class HmsBasinBuilder:
         for record in spec["reaches"]:
             line = shape(record["geometry"])
             midpoint = line.interpolate(0.5, normalized=True)
+            muskingum_x = 0.2
             routing_k = max(1.0, round(max(record.get("length_mi", 0.1), 0.1) * 2.0, 3))
             fields = [
                 ("Last Modified Date", timestamp["date"]),
@@ -1456,8 +1489,13 @@ class HmsBasinBuilder:
                 ("Route", "Muskingum"),
                 ("Initial Variable", "Combined Inflow"),
                 ("Muskingum K", routing_k),
-                ("Muskingum x", 0.2),
-                ("Muskingum Steps", 5),
+                ("Muskingum x", muskingum_x),
+                (
+                    "Muskingum Steps",
+                    HmsBasinBuilder._muskingum_steps(
+                        record["name"], routing_k, muskingum_x, time_interval_minutes
+                    ),
+                ),
                 ("Channel Loss", "None"),
             ]
             HmsBasinBuilder._append_block(lines, f"Reach: {record['name']}", fields)
@@ -1646,8 +1684,14 @@ class HmsBasinBuilder:
         run_name: str,
         hms_version_profile: str = "4.13",
         terminal_node_mode: str = "sink",
+        time_interval_minutes: Optional[float] = None,
     ) -> Dict[str, Path]:
-        """Clone a real HMS project shell and stage a TauDEM import into it."""
+        """Clone a real HMS project shell and stage a TauDEM import into it.
+
+        ``time_interval_minutes`` sets the Muskingum subreaches (see
+        :meth:`write_basin_scaffold`). By default it is the time interval of the
+        template control specification that the new control file is cloned from.
+        """
         from .HmsPrj import HmsPrj
 
         HmsBasinBuilder._validate_supported_hms_profile(hms_version_profile)
@@ -1679,12 +1723,19 @@ class HmsBasinBuilder:
         control_path = output_dir / f"{control_stem}.control"
         run_path = project.project_file.with_suffix(".run")
 
+        if time_interval_minutes is None:
+            # control_df reports 0 when it cannot read the interval
+            time_interval_minutes = (
+                int(project.control_df.iloc[0]["time_interval_minutes"]) or 5
+            )
+
         HmsBasinBuilder.write_basin_scaffold(
             spec=spec,
             basin_path=basin_path,
             basin_name=basin_name,
             hms_version_profile=hms_version_profile,
             terminal_node_mode=terminal_node_mode,
+            time_interval_minutes=time_interval_minutes,
         )
         HmsBasinBuilder.write_sqlite_geometry(
             spec=spec,
@@ -1812,6 +1863,7 @@ class HmsBasinBuilder:
             run_name=run_name,
             hms_version_profile=hms_version_profile,
             terminal_node_mode=terminal_node_mode,
+            time_interval_minutes=time_interval_minutes,
         )
 
         unit_system = HmsBasinBuilder._normalize_unit_system(spec.get("unit_system", "English"))
