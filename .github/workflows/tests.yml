@@ -1,0 +1,38 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    name: Offline tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        # pyproject.toml requires Python >= 3.11.5.
+        python-version: ['3.11', '3.12']
+    env:
+      CI: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install hms-commander with test and GIS extras
+        run: python -m pip install -e ".[dev,gis]"
+      - name: Run the offline test suite (no HEC-HMS, Java or network)
+        run: >-
+          python -m pytest -p no:cacheprovider
+          -m "not requires_hms and not local_hms and not requires_java and not requires_network"
+          --basetemp "${{ runner.temp }}/pytest"
+          -q

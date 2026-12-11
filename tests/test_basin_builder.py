@@ -382,3 +382,38 @@ def test_bootstrap_taudem_atlas14_project_converts_manual_metric_depths_to_inche
     assert atlas14_report["atlas14"]["depths_inches"] == pytest.approx(depths_inches)
     assert "     Depth: 0.861" in met_content
     assert "     Depth: 21.8694" not in met_content
+
+
+@pytest.mark.requires_gis
+def test_write_basin_scaffold_sizes_muskingum_steps_from_time_interval(
+    spring_creek_taudem_fixture_root,
+    tmp_path,
+    caplog,
+):
+    import logging
+
+    spec = HmsBasinBuilder.build_taudem_hms_spec(spring_creek_taudem_fixture_root)
+
+    legacy_path = tmp_path / "legacy.basin"
+    HmsBasinBuilder.write_basin_scaffold(spec=spec, basin_path=legacy_path, basin_name="Legacy")
+    legacy_steps = re.findall(r"Muskingum Steps: (\d+)", legacy_path.read_text(encoding="utf-8"))
+    assert legacy_steps and set(legacy_steps) == {"5"}
+
+    sized_path = tmp_path / "sized.basin"
+    with caplog.at_level(logging.WARNING):
+        HmsBasinBuilder.write_basin_scaffold(
+            spec=spec,
+            basin_path=sized_path,
+            basin_name="Sized",
+            time_interval_minutes=5,
+        )
+    content = sized_path.read_text(encoding="utf-8")
+    pairs = re.findall(r"Muskingum K: ([\d.]+)\s+Muskingum x: ([\d.]+)\s+Muskingum Steps: (\d+)",
+                       content)
+    assert len(pairs) == 60
+    for k_text, x_text, n_text in pairs:
+        k_sub = float(k_text) * 60.0 / int(n_text)
+        x = float(x_text)
+        assert 2.0 * k_sub * x <= 5.0 + 1e-9 <= 2.0 * k_sub * (1.0 - x) + 2e-9
+    # The scaffold's 5-minute minimum lag is shorter than dt / 0.29.
+    assert "0.29 x SCS lag" in caplog.text
