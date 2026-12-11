@@ -58,7 +58,11 @@ import pandas as pd
 
 from .Decorators import log_call
 from .LoggingConfig import get_logger
-from ._hyetograph import build_hyetograph_frame
+from ._hyetograph import (
+    alternating_block_order,
+    build_hyetograph_frame,
+    peak_block_index,
+)
 
 logger = get_logger(__name__)
 
@@ -175,33 +179,9 @@ class BalancedFrequencyStorm:
         """
         order = np.asarray(increments, dtype=float)
         n = len(order)
-        peak = BalancedFrequencyStorm._peak_index(n, peak_position_pct)
-        out = np.zeros(n)
-        out[peak] = order[0]
-        lo, hi = peak - 1, peak + 1
-        place_before = True
-        for value in order[1:]:
-            if place_before:
-                if lo >= 0:
-                    out[lo] = value
-                    lo -= 1
-                else:
-                    out[hi] = value
-                    hi += 1
-            else:
-                if hi < n:
-                    out[hi] = value
-                    hi += 1
-                else:
-                    out[lo] = value
-                    lo -= 1
-            place_before = not place_before
+        out = np.empty(n)
+        out[alternating_block_order(n, peak_block_index(n, peak_position_pct))] = order
         return out
-
-    @staticmethod
-    def _peak_index(n: int, peak_position_pct: float) -> int:
-        """0-based index of the peak block among ``n`` blocks."""
-        return min(max(int(math.floor(peak_position_pct / 100.0 * n + 1e-9)), 0), n - 1)
 
     # ------------------------------------------------------------------
     # Public API
