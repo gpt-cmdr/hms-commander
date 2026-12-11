@@ -24,7 +24,8 @@ bibliography: paper.bib
 The Hydrologic Engineering Center's Hydrologic Modeling System (HEC-HMS)
 simulates precipitation-runoff processes in dendritic watersheds and is widely
 used for flood studies in the United States [@feldman2000; @hechmsum].
-`hms-commander` [@hmscommander] is an open-source, MIT-licensed Python library
+`hms-commander` [@hmscommander] is an independent, open-source, MIT-licensed Python library
+(not affiliated with, endorsed by, or supported by HEC or the U.S. Army Corps of Engineers)
 that makes HEC-HMS work scriptable while the ordinary HEC-HMS project remains
 the engineering record. It inventories a project into pandas tables
 [@mckinney2010], reads and edits basin, meteorologic, control, gage, and run
@@ -128,8 +129,8 @@ refuses every network connection in that mode. The `Atlas14Storm`,
 `FrequencyStorm`, and `ScsTypeStorm` generators are checked against
 incremental precipitation computed by HEC-HMS 4.13 to within 0.001 inch.
 `HmsRoundTripValidator.roundtrip_open_save_close` lets HEC-HMS open and save a
-cloned project, so that any semantic rewrite of a file written by
-`hms-commander` is detected and classified. A further test keeps this paper
+cloned project and compares selected core project files after normalization, so
+that semantic rewrites within those core files are detected and classified. A further test keeps this paper
 consistent with the code: every class and method it names must exist in the
 package.
 
