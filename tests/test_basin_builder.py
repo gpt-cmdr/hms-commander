@@ -412,7 +412,9 @@ def test_write_basin_scaffold_sizes_muskingum_steps_from_time_interval(
                        content)
     assert len(pairs) == 60
     for k_text, x_text, n_text in pairs:
-        k_sub = float(k_text) * 60.0 / int(n_text)
+        n_steps = int(n_text)
+        assert HmsBasinBuilder.MUSKINGUM_MIN_STEPS <= n_steps <= HmsBasinBuilder.MUSKINGUM_MAX_STEPS
+        k_sub = float(k_text) * 60.0 / n_steps
         x = float(x_text)
         assert 2.0 * k_sub * x <= 5.0 + 1e-9 <= 2.0 * k_sub * (1.0 - x) + 2e-9
     # The scaffold's 5-minute minimum lag is shorter than dt / 0.29.

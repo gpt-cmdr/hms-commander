@@ -22,6 +22,7 @@ jobs:
     env:
       CI: '1'
       PYTHONDONTWRITEBYTECODE: '1'
+      HMS_COMMANDER_TEST_OFFLINE: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

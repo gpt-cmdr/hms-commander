@@ -357,8 +357,37 @@ class TestApplyArfTableGlobalFallback:
         assert result["subbasins_updated"] == 1
         assert result["depths_modified"] == 1
         text = met.read_text(encoding="utf-8")
-        assert "Depth: 2.0000" in text      # S1 scaled
-        assert "Depth: 10.0" in text        # global block untouched
+        assert "     Depth: 2.0000\nEnd:\n" in text  # S1 scaled without splicing End:
+        assert "     Depth: 10.0\nEnd:\n" in text    # global block untouched
+
+    @pytest.mark.parametrize("table", [{"TYPO": 0.5}, {"S2": 0.0}])
+    def test_unmatched_or_depthless_keys_do_not_trigger_global_fallback_on_mixed_met(
+        self, tmp_path, table
+    ):
+        """When a met file has per-subbasin Depth: lines, unmatched/depthless table keys
+        must NOT silently trigger global mean-ARF scaling on unrelated blocks."""
+        from hms_commander import HmsArf
+
+        original = (
+            "Meteorology: per_sub\n"
+            "     Precipitation Method: Frequency Based Hypothetical\n"
+            "End:\n\n"
+            "Precip Method Parameters: Frequency Based Hypothetical\n"
+            "     Depth: 10.0\n"
+            "End:\n\n"
+            "Subbasin: S1\n"
+            "     Depth: 4.0\n"
+            "End:\n\n"
+            "Subbasin: S2\n"
+            "End:\n"
+        )
+        met = tmp_path / "per_sub_unmatched.met"
+        met.write_text(original, encoding="utf-8")
+        result = HmsArf.apply_arf(met, arf_table=table, preserve_original=False)
+        assert result["subbasins_updated"] == 0
+        assert result["subbasins_skipped"] == 2
+        assert result["depths_modified"] == 0
+        assert met.read_text(encoding="utf-8") == original
 
 
 class TestLookupArfFromDarContinuity:

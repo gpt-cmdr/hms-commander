@@ -288,7 +288,8 @@ class HmsArf:
         if not current_depths:
             logger.warning("No precipitation depths found in met file — applying ARF to depth lines directly")
 
-        depth_pattern = r'^(\s*Depth:\s*)([\d.]+)\s*$'
+        # Use horizontal whitespace only so trailing newlines before `End:` are never consumed.
+        depth_pattern = r'^([ \t]*Depth:[ \t]*)([\d.]+)[ \t]*$'
         depth_matches = list(re.finditer(depth_pattern, content, re.MULTILINE))
 
         if depth_matches and arf_dict:
@@ -296,8 +297,12 @@ class HmsArf:
 
             subbasin_pattern = r'Subbasin:\s*(.+?)\n(.*?)End:'
             subbasin_matches = list(re.finditer(subbasin_pattern, content, re.DOTALL))
+            has_any_subbasin_depths = any(
+                re.search(depth_pattern, m.group(2), re.MULTILINE)
+                for m in subbasin_matches
+            )
 
-            if subbasin_matches:
+            if subbasin_matches and has_any_subbasin_depths:
                 for match in reversed(subbasin_matches):
                     subbasin_name = match.group(1).strip()
                     if subbasin_name not in arf_dict:
@@ -316,10 +321,9 @@ class HmsArf:
                     for dm in reversed(block_depths):
                         old_val = float(dm.group(2))
                         new_val = old_val * arf_val
-                        abs_start = block_start + dm.start()
-                        abs_end = block_start + dm.end()
-                        new_line = f"{dm.group(1)}{new_val:.4f}"
-                        content = content[:abs_start] + new_line + content[abs_end:]
+                        abs_start = block_start + dm.start(2)
+                        abs_end = block_start + dm.end(2)
+                        content = content[:abs_start] + f"{new_val:.4f}" + content[abs_end:]
 
                     changes.append({
                         'subbasin': subbasin_name,
@@ -328,18 +332,16 @@ class HmsArf:
                     })
                     subbasins_updated += 1
 
-            if subbasins_updated == 0:
-                # Global fallback: no Subbasin: block carries Depth: lines (for
-                # example Frequency Based Hypothetical met files, whose Subbasin:
-                # blocks are empty), so scale every Depth: line by the mean ARF.
-                # Content is unchanged at this point, so the offsets in
-                # depth_matches are still valid.
+            elif not has_any_subbasin_depths:
+                # Global fallback: no Subbasin: block in this met file carries
+                # per-subbasin Depth: lines (for example Frequency Based Hypothetical
+                # met files whose Subbasin: blocks are empty), so scale the global
+                # Depth: lines by the mean ARF.
                 subbasins_skipped = 0
                 for dm in reversed(depth_matches):
                     old_val = float(dm.group(2))
                     new_val = old_val * mean_arf
-                    new_line = f"{dm.group(1)}{new_val:.4f}"
-                    content = content[:dm.start()] + new_line + content[dm.end():]
+                    content = content[:dm.start(2)] + f"{new_val:.4f}" + content[dm.end(2):]
 
                 changes.append({
                     'subbasin': 'all (global)',
@@ -589,7 +591,7 @@ class HmsArf:
     def _basin_area_unit(basin_path: Path) -> Optional[str]:
         """Area unit of a .basin file from its ``Unit System:`` line, or None."""
         content = HmsFileParser.read_file(basin_path)
-        match = re.search(r'^\s*Unit System:\s*(\S+)', content, re.MULTILINE)
+        match = re.search(r'^\s*Unit System:\s*(\S+)', content, re.MULTILINE | re.IGNORECASE)
         if match is None:
             return None
         return HmsArf._AREA_UNIT_BY_SYSTEM.get(match.group(1).strip().lower())

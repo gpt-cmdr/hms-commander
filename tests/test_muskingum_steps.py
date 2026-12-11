@@ -54,17 +54,30 @@ def test_steps_lie_in_positivity_cone(k_hours, x, dt_minutes):
     steps = HmsBasinBuilder.compute_safe_muskingum_steps(k_hours, x, dt_minutes)
     k_minutes = k_hours * 60.0
     assert steps >= 1
+    assert steps <= HmsBasinBuilder.MUSKINGUM_MAX_STEPS
     assert 2.0 * k_minutes * x / dt_minutes <= steps + 1e-9
     assert steps <= 2.0 * k_minutes * (1.0 - x) / dt_minutes + 1e-9
     assert min(_weights(k_hours, x, dt_minutes, steps)) >= -1e-12
 
 
+def test_hms_100_step_cap_preserved_when_feasible():
+    """(K=4 hr, X=0.2, dt=1 min) has positivity cone [96, 384]; 100 is inside both [1, 100] and the cone."""
+    steps = HmsBasinBuilder.compute_safe_muskingum_steps(4.0, 0.2, 1.0)
+    assert steps == 100
+    assert min(_weights(4.0, 0.2, 1.0, steps)) >= 0
+    # Extreme tiny dt with X=0 has lower bound 0 and upper bound >> 100: feasible at 100 with no OverflowError.
+    assert HmsBasinBuilder.compute_safe_muskingum_steps(1.0, 0.0, 1e-320) == 100
+
+
 @pytest.mark.parametrize(
     "k_hours,x,dt_minutes,expected",
     [
-        (4.0, 0.6, 5.0, 48),    # X > 0.5: range is empty
-        (1.0, 0.2, 120.0, 1),   # dt > 2 K (1 - X): even N = 1 gives C3 < 0
-        (1.1, 0.5, 60.0, 1),    # X = 0.5 with non-integer K / dt
+        (1.0, 0.2, 120.0, 1),          # dt > 2 K (1 - X): even N = 1 gives C3 < 0
+        (1.1, 0.5, 60.0, 1),           # X = 0.5 with non-integer K / dt
+        (1.0, 0.5, 60.00000001, 1),    # tiny dt overshoot at X = 0.5: strictly empty cone
+        (5.0, 0.2, 1.0, 100),          # lower bound 120 > HMS 100-step cap
+        (1e308, 0.2, 5.0, 100),        # extreme finite K: no OverflowError, capped at 100
+        (1.0, 0.2, 1e-320, 100),       # extreme small dt with X > 0: no OverflowError, warns & caps at 100
     ],
 )
 def test_no_admissible_steps_warns_and_falls_back(k_hours, x, dt_minutes, expected, caplog):
@@ -76,8 +89,20 @@ def test_no_admissible_steps_warns_and_falls_back(k_hours, x, dt_minutes, expect
 
 @pytest.mark.parametrize(
     "k_hours,x,dt_minutes",
-    [(0.0, 0.2, 5.0), (-1.0, 0.2, 5.0), (1.0, -0.1, 5.0), (1.0, 0.2, 0.0),
-     (math.inf, 0.2, 5.0), (1.0, math.nan, 5.0)],
+    [
+        (0.0, 0.2, 5.0),
+        (-1.0, 0.2, 5.0),
+        (1.0, -0.1, 5.0),
+        (1.0, 0.500000000001, 60.0),
+        (4.0, 0.6, 5.0),
+        (1.0, 0.2, 0.0),
+        (math.inf, 0.2, 5.0),
+        (1.0, math.nan, 5.0),
+        (True, 0.2, 5.0),
+        (1.0, False, 5.0),
+        (1.0, 0.2, True),
+        ("4.0", 0.2, 5.0),
+    ],
 )
 def test_invalid_arguments_raise(k_hours, x, dt_minutes):
     with pytest.raises(ValueError):

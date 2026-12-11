@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import json
 import math
+import numbers
 import re
 import shutil
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
@@ -1368,68 +1370,91 @@ class HmsBasinBuilder:
     MUSKINGUM_DEFAULT_STEPS = 5
     # HEC-HMS guidance: the compute time step should not exceed 0.29 x SCS lag.
     SCS_LAG_TIMESTEP_RATIO = 0.29
+    # HEC-HMS 4.13 hard bounds on Muskingum Number of Subreaches (hms/model/basin/j/N.class, msg 41165).
+    MUSKINGUM_MIN_STEPS = 1
+    MUSKINGUM_MAX_STEPS = 100
 
     @staticmethod
     @log_call
     def compute_safe_muskingum_steps(k_hours: float, x: float, dt_minutes: float) -> int:
         """
-        Choose a Muskingum sub-reach count that keeps every routing weight non-negative.
+        Choose a Muskingum sub-reach count in ``[1, 100]`` that keeps routing weights non-negative.
 
         With ``N`` sub-reaches each sub-reach has travel time ``K/N``, and the
         Muskingum weights ``C1``, ``C2`` and ``C3`` are all non-negative exactly when
 
             2 K X / dt  <=  N  <=  2 K (1 - X) / dt
 
-        (``K`` and ``dt`` in the same time unit).  The returned ``N`` is the
-        integer nearest ``K / dt``, the centre of that interval, clamped into it.
+        (``K`` and ``dt`` in the same time unit), intersected with HEC-HMS 4.13's
+        permitted input range ``1 <= N <= 100``.  Exact rational arithmetic
+        (``fractions.Fraction`` from the decimal float representation) is used so
+        boundary comparisons have no floating-point epsilon ambiguity or overflow.
+        The returned ``N`` is the integer nearest ``K / dt`` clamped into that
+        intersection.
 
-        When no integer lies in the interval (``X > 0.5``, ``X = 0.5`` with a
-        non-integer ``K / dt``, or ``dt > 2 K (1 - X)``) no sub-reach count avoids
-        a negative weight.  A warning is logged and ``max(1, round(K / dt))`` is
-        returned.
+        When the intersection is empty (e.g. ``X = 0.5`` with non-integer ``K / dt``,
+        ``dt > 2 K (1 - X)``, or ``2 K X / dt > 100``), no HEC-HMS-valid sub-reach
+        count avoids a negative weight.  A warning is logged and
+        ``min(100, max(1, round(K / dt)))`` is returned.
 
         Args:
             k_hours: Muskingum K for the whole reach, in hours (> 0)
-            x: Muskingum X (>= 0)
+            x: Muskingum X (0 <= X <= 0.5)
             dt_minutes: Compute time step, in minutes (> 0)
 
         Returns:
-            int: Number of sub-reaches (``Muskingum Steps``), at least 1
+            int: Number of sub-reaches (``Muskingum Steps``), in ``[1, 100]``
 
         Raises:
-            ValueError: ``k_hours`` or ``dt_minutes`` not positive and finite, or
-                ``x`` negative or not finite
+            ValueError: If any argument is a ``bool``, non-real, non-finite,
+                ``k_hours <= 0``, ``dt_minutes <= 0``, or ``x`` outside ``[0, 0.5]``
 
         Example:
             >>> HmsBasinBuilder.compute_safe_muskingum_steps(4.0, 0.2, 5)
             48
         """
-        k_hours = float(k_hours)
-        x = float(x)
-        dt_minutes = float(dt_minutes)
-        if not math.isfinite(k_hours) or k_hours <= 0:
-            raise ValueError(f"k_hours must be positive and finite, got {k_hours}")
-        if not math.isfinite(dt_minutes) or dt_minutes <= 0:
-            raise ValueError(f"dt_minutes must be positive and finite, got {dt_minutes}")
-        if not math.isfinite(x) or x < 0:
-            raise ValueError(f"x must be non-negative and finite, got {x}")
+        for param_name, raw in (("k_hours", k_hours), ("x", x), ("dt_minutes", dt_minutes)):
+            if isinstance(raw, bool) or not isinstance(raw, numbers.Real):
+                raise ValueError(f"{param_name} must be a real number, got {raw!r}")
 
-        k_minutes = k_hours * 60.0
-        # Small tolerance so bounds that are whole numbers in exact arithmetic
-        # are not lost to floating-point rounding.
-        eps = 1e-9
-        lower = max(1, math.ceil(2.0 * k_minutes * x / dt_minutes - eps))
-        upper = math.floor(2.0 * k_minutes * (1.0 - x) / dt_minutes + eps)
-        target = max(1, int(round(k_minutes / dt_minutes)))
+        k_val = float(k_hours)
+        x_val = float(x)
+        dt_val = float(dt_minutes)
+        if not math.isfinite(k_val) or k_val <= 0:
+            raise ValueError(f"k_hours must be positive and finite, got {k_hours!r}")
+        if not math.isfinite(dt_val) or dt_val <= 0:
+            raise ValueError(f"dt_minutes must be positive and finite, got {dt_minutes!r}")
+        if not math.isfinite(x_val) or not (0.0 <= x_val <= 0.5):
+            raise ValueError(f"x must be finite and in [0, 0.5], got {x!r}")
+
+        k_min_frac = Fraction(str(k_val)) * 60
+        x_frac = Fraction(str(x_val))
+        dt_frac = Fraction(str(dt_val))
+
+        lo_frac = (2 * k_min_frac * x_frac) / dt_frac
+        hi_frac = (2 * k_min_frac * (1 - x_frac)) / dt_frac
+        lower = max(HmsBasinBuilder.MUSKINGUM_MIN_STEPS, math.ceil(lo_frac))
+        upper = min(HmsBasinBuilder.MUSKINGUM_MAX_STEPS, math.floor(hi_frac))
+        target = min(
+            HmsBasinBuilder.MUSKINGUM_MAX_STEPS,
+            max(HmsBasinBuilder.MUSKINGUM_MIN_STEPS, int(round(k_min_frac / dt_frac))),
+        )
 
         if lower <= upper:
             return min(max(target, lower), upper)
 
+        def _fmt_frac(val: Fraction) -> str:
+            try:
+                return f"{float(val):.3f}"
+            except OverflowError:
+                return f"{val.numerator}/{val.denominator}"
+
         logger.warning(
-            f"No Muskingum sub-reach count keeps all routing weights non-negative "
-            f"for K={k_hours:g} hr, X={x:g}, dt={dt_minutes:g} min "
-            f"(stable range {2.0 * k_minutes * x / dt_minutes:.3f} <= N <= "
-            f"{2.0 * k_minutes * (1.0 - x) / dt_minutes:.3f}); using N={target}"
+            f"No Muskingum sub-reach count in "
+            f"[{HmsBasinBuilder.MUSKINGUM_MIN_STEPS}, {HmsBasinBuilder.MUSKINGUM_MAX_STEPS}] "
+            f"keeps all routing weights non-negative for K={k_val:g} hr, X={x_val:g}, "
+            f"dt={dt_val:g} min (stable range {_fmt_frac(lo_frac)} <= N <= "
+            f"{_fmt_frac(hi_frac)}); using N={target}"
         )
         return target
 
