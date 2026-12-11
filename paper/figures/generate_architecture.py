@@ -56,7 +56,7 @@ LAYERS = [
         [
             ("Atlas14Storm", "NOAA Atlas 14"),
             ("FrequencyStorm", "TP-40"),
-            ("ScsTypeStorm", "NRCS Type I-III"),
+            ("ScsTypeStorm", "NRCS I, IA, II, III"),
             ("HmsArf", "depth-area reduction"),
             ("HmsTauDEM", "DEM delineation"),
             ("HmsBasinBuilder", "experimental scaffold"),

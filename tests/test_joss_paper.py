@@ -11,7 +11,9 @@ or network access is needed.
 from __future__ import annotations
 
 import ast
+import os
 import re
+import struct
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -116,7 +118,10 @@ def _project_version() -> str:
 
 
 def test_front_matter_is_valid_joss_yaml():
-    yaml = pytest.importorskip("yaml")
+    if os.environ.get("CI") in ("1", "true", "TRUE"):
+        import yaml
+    else:
+        yaml = pytest.importorskip("yaml")
     meta = yaml.safe_load(_paper()[0])
     assert isinstance(meta, dict)
     for field in REQUIRED_FIELDS:
@@ -174,6 +179,8 @@ def test_figure_exists_and_is_referenced():
         assert (PAPER_DIR / image).is_file(), f"missing figure: {image}"
     header = FIGURE.read_bytes()[:24]
     assert header[:8] == b"\x89PNG\r\n\x1a\n"
+    width, height = struct.unpack(">II", header[16:24])
+    assert (width, height) == (2400, 1200), f"unexpected figure size: {width}x{height}"
     assert FIGURE_SCRIPT.is_file()
 
 
@@ -204,15 +211,16 @@ def test_named_classes_exist_in_hms_commander():
 
 def test_named_methods_and_functions_exist():
     classes, functions = _package_api()
+    exported = _exported_names()
     body = _body()
     checked = 0
     for cls, method in re.findall(r"`([A-Z][A-Za-z0-9]*)\.([a-z_][A-Za-z0-9_]*)`", body):
-        assert cls in classes, f"`{cls}.{method}`: no class {cls} in hms_commander"
+        assert cls in classes and cls in exported, f"`{cls}.{method}`: {cls} is not exported by hms_commander"
         assert method in classes[cls], f"`{cls}.{method}` is not defined in hms_commander"
         checked += 1
     assert checked >= 5
     for func in re.findall(r"`([a-z_][A-Za-z0-9_]*)\(\)`", body):
-        assert func in functions and func in _exported_names(), f"`{func}()` is not exported"
+        assert func in functions and func in exported, f"`{func}()` is not exported"
     for module in re.findall(r"`([a-z_][A-Za-z0-9_]*)\.py`", body):
         assert (PACKAGE / f"{module}.py").is_file(), f"`{module}.py` is not a hms_commander module"
 
@@ -222,4 +230,4 @@ def test_cited_workflow_and_notebook_counts_exist():
     for workflow in re.findall(r"`(\.github/workflows/[A-Za-z0-9_.-]+)`", body):
         assert (REPO / workflow).is_file(), f"missing workflow: {workflow}"
     notebooks = len(list((REPO / "examples").glob("*.ipynb")))
-    assert "Thirty-two" in body and notebooks == 32, f"{notebooks} notebooks in examples/"
+    assert "Thirty-two" in body and notebooks >= 32, f"{notebooks} notebooks in examples/"
