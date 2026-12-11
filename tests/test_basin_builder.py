@@ -419,3 +419,37 @@ def test_write_basin_scaffold_sizes_muskingum_steps_from_time_interval(
         assert 2.0 * k_sub * x <= 5.0 + 1e-9 <= 2.0 * k_sub * (1.0 - x) + 2e-9
     # The scaffold's 5-minute minimum lag is shorter than dt / 0.29.
     assert "0.29 x SCS lag" in caplog.text
+
+
+def test_clone_placeholder_control_syncs_time_interval_and_bootstrap_validates_early(tmp_path):
+    template_ctrl = tmp_path / "template.control"
+    template_ctrl.write_text(
+        "Control: Template\n"
+        "     Start Date: 1 January 2000\n"
+        "     Time Interval: 60\n"
+        "End:\n",
+        encoding="utf-8",
+    )
+    kept = tmp_path / "kept.control"
+    HmsBasinBuilder._clone_placeholder_control(template_ctrl, kept, "Kept")
+    assert "     Time Interval: 60\n" in kept.read_text(encoding="utf-8")
+
+    synced = tmp_path / "synced.control"
+    HmsBasinBuilder._clone_placeholder_control(template_ctrl, synced, "Synced", time_interval_minutes=5)
+    assert "     Time Interval: 5\n" in synced.read_text(encoding="utf-8")
+
+    template_dir = tmp_path / "tpl_proj"
+    template_dir.mkdir()
+    out_dir = tmp_path / "out_proj"
+    with pytest.raises(ValueError, match="time_interval_minutes must be positive and finite"):
+        HmsBasinBuilder.bootstrap_taudem_project(
+            spec={},
+            template_project_dir=template_dir,
+            output_dir=out_dir,
+            basin_name="B",
+            met_name="M",
+            control_name="C",
+            run_name="R",
+            time_interval_minutes=0,
+        )
+    assert not out_dir.exists()

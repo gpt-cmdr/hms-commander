@@ -1144,6 +1144,7 @@ class HmsBasinBuilder:
         template_control_path: Path,
         control_path: Path,
         control_name: str,
+        time_interval_minutes: Optional[float] = None,
     ) -> Path:
         """Clone a control file and rename it for TauDEM import scaffolding."""
         content = HmsBasinBuilder._read_text_with_fallback(template_control_path)
@@ -1157,6 +1158,18 @@ class HmsBasinBuilder:
                 rf"\1{description_line}\n",
                 content,
                 count=1,
+                flags=re.MULTILINE,
+            )
+        if time_interval_minutes is not None:
+            interval_text = (
+                str(int(time_interval_minutes))
+                if float(time_interval_minutes).is_integer()
+                else f"{float(time_interval_minutes):g}"
+            )
+            content = re.sub(
+                r"^(\s+Time Interval:).*$",
+                rf"\1 {interval_text}",
+                content,
                 flags=re.MULTILINE,
             )
         return HmsBasinBuilder._write_text(control_path, content)
@@ -1793,6 +1806,16 @@ class HmsBasinBuilder:
 
         HmsBasinBuilder._validate_supported_hms_profile(hms_version_profile)
         HmsBasinBuilder._validate_terminal_node_mode(terminal_node_mode)
+        if time_interval_minutes is not None:
+            if (
+                isinstance(time_interval_minutes, bool)
+                or not isinstance(time_interval_minutes, numbers.Real)
+                or not math.isfinite(float(time_interval_minutes))
+                or float(time_interval_minutes) <= 0
+            ):
+                raise ValueError(
+                    f"time_interval_minutes must be positive and finite, got {time_interval_minutes!r}"
+                )
 
         template_project_dir = Path(template_project_dir)
         output_dir = Path(output_dir)
@@ -1838,7 +1861,12 @@ class HmsBasinBuilder:
         template_met_path = Path(project.met_df.iloc[0]["full_path"])
         template_control_path = Path(project.control_df.iloc[0]["full_path"])
         HmsBasinBuilder._clone_placeholder_met(template_met_path, met_path, met_name, basin_name)
-        HmsBasinBuilder._clone_placeholder_control(template_control_path, control_path, control_name)
+        HmsBasinBuilder._clone_placeholder_control(
+            template_control_path,
+            control_path,
+            control_name,
+            time_interval_minutes=time_interval_minutes,
+        )
 
         HmsBasinBuilder._register_project_block(
             hms_path=project.project_file,

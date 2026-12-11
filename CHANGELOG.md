@@ -10,17 +10,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `HmsBasinBuilder.compute_safe_muskingum_steps(k_hours, x, dt_minutes)` chooses a
-  Muskingum sub-reach count `N` with `2KX/dt <= N <= 2K(1-X)/dt`, the range in which
-  all three routing weights are non-negative. It returns the integer nearest `K/dt`
-  in that range, and logs a warning and returns `max(1, round(K/dt))` when no integer
-  lies in it.
+  Muskingum sub-reach count `N` in `[1, 100]` (HEC-HMS 4.13's permitted range) with
+  `2KX/dt <= N <= 2K(1-X)/dt`, the range in which all three routing weights are
+  non-negative. Using exact rational arithmetic, it returns the integer nearest `K/dt`
+  in that bounded range, and logs a warning and returns `min(100, max(1, round(K/dt)))`
+  when no integer lies in it.
 - `write_basin_scaffold` and `bootstrap_taudem_project` take
   `time_interval_minutes`. When given, each reach's `Muskingum Steps` comes from
-  `compute_safe_muskingum_steps` (instead of a fixed 5) and one warning lists the
+  `compute_safe_muskingum_steps` (instead of a fixed 5), the cloned control's
+  `Time Interval` is synced to `time_interval_minutes`, and one warning lists the
   subbasins whose SCS lag is less than `dt / 0.29`. `bootstrap_taudem_atlas14_project`
-  passes its `time_interval_minutes`. Without it, `Muskingum Steps` is 5, as before.
-  With the fixed 5, a 4-hour reach at a 5-minute step had `C1 = -14.2/81.8`, so a dry
-  start routed a rising inflow to a negative outflow.
+  forwards its `time_interval_minutes` (default `5` minutes). When `write_basin_scaffold`
+  or `bootstrap_taudem_project` omits `time_interval_minutes`, `Muskingum Steps` stays
+  `5` and the template control interval is preserved. With the fixed 5, a 4-hour reach
+  at a 5-minute step had `C1 = -14.2/81.8`, so a dry start routed a rising inflow to a
+  negative outflow.
 - `HmsArf.compute_kcda_cdas` (and `build_kcda_arf_table`) return `cda` (model area
   units), `area_unit` (`"sq mi"` for English, `"km2"` for Metric, from the basin's
   `Unit System:`), `cda_sqmi` and `cda_ac`. The existing `cda_acres` column is
@@ -31,14 +35,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `HmsArf.apply_arf(arf_table=...)` scales every `Depth:` line by the mean ARF when no
-  listed `Subbasin:` block has `Depth:` lines. The fallback was attached to the wrong
-  branch, so on Frequency Based Hypothetical met files (empty `Subbasin:` blocks) it
-  modified no depths and reported `depths_modified == 0`.
-- `HmsArf.lookup_arf_from_dar` is continuous at the first curve point. The curve is
-  anchored at `(0, 1.0)` and interpolated linearly to its first point; it previously
-  returned 1.0 up to the first curve area and then jumped to that point's ARF.
-  Results change only below the first curve area, and only when its ARF is below 1.0.
+- `HmsArf.apply_arf(arf_table=...)` scales every global `Depth:` line by the mean ARF
+  when no `Subbasin:` block anywhere in the met file carries `Depth:` lines (such as
+  Frequency Based Hypothetical met files with empty `Subbasin:` blocks) and preserves
+  the line break before `End:` in per-subbasin updates. Previously, the global fallback
+  was unreachable when empty `Subbasin:` blocks existed (`depths_modified == 0`).
+- `HmsArf.lookup_arf_from_dar` is continuous at the first positive curve point: when
+  the first knot area is positive, the curve is anchored at `(0, 1.0)` and interpolated
+  linearly to its first point (explicit zero-area knots are preserved as given).
+  Results change at or below the first positive curve area when its ARF is below 1.0.
 - `[0.3.1]` entries that named `HmsDss.write_timeseries` are marked as corrections:
   that release did not include it, and it was added in 0.5.0. The
   `write_timeseries` examples in `docs/data_formats/` use its `times`/`values`
