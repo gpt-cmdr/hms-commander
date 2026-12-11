@@ -152,17 +152,18 @@ print(df)
 ```python
 import pandas as pd
 
-# Create time-series data
-dates = pd.date_range(start='2020-01-01', periods=96, freq='15min')
+# Create time-series data (end-of-period stamps, regular 15-minute interval)
+dates = pd.date_range(start='2020-01-01 00:15', periods=96, freq='15min')
 values = [0.1, 0.2, 0.5, ...]  # 96 precipitation values
-df = pd.DataFrame({'Value': values}, index=dates)
 
 # Write to DSS
 HmsDss.write_timeseries(
     dss_file="input/precip.dss",
     pathname="/BASIN/GAGE1/PRECIP-INC/01JAN2020/15MIN/OBS/",
-    data=df,
-    units="IN"
+    times=dates,
+    values=values,
+    units="IN",
+    data_type="PER-CUM",
 )
 ```
 
@@ -325,20 +326,20 @@ HmsResults.export_results_to_csv(
 from hms_commander import HmsDss
 import pandas as pd
 
-# Create 24-hour precipitation hyetograph
-dates = pd.date_range(start='2020-01-01', periods=96, freq='15min')
+# Create 24-hour precipitation hyetograph (end-of-period stamps)
+dates = pd.date_range(start='2020-01-01 00:15', periods=96, freq='15min')
 
 # Example: SCS Type III distribution
 precip_values = [...]  # 96 incremental values
-
-precip_df = pd.DataFrame({'Value': precip_values}, index=dates)
 
 # Write to DSS for input
 HmsDss.write_timeseries(
     dss_file="input/design_storm.dss",
     pathname="/BASIN/GAGE1/PRECIP-INC/01JAN2020/15MIN/ATLAS14/",
-    data=precip_df,
-    units="IN"
+    times=dates,
+    values=precip_values,
+    units="IN",
+    data_type="PER-CUM",
 )
 ```
 
