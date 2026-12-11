@@ -27,11 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   negative outflow.
 - `HmsArf.compute_kcda_cdas` (and `build_kcda_arf_table`) return `cda` (model area
   units), `area_unit` (`"sq mi"` for English, `"km2"` for Metric, from the basin's
-  `Unit System:`), `cda_sqmi` and `cda_ac`. The existing `cda_acres` column is
-  unchanged: it holds model area units, not acres, and is kept for existing callers.
+  `Unit System:`), `cda_sqmi` and `cda_ac`.
 - `CITATION.cff`, a Contributor Covenant 2.1 `CODE_OF_CONDUCT.md`, and a `Tests`
   workflow that runs the offline test suite on Ubuntu and Windows with Python 3.11
   and 3.12.
+
+### Removed
+
+- **Breaking:** `HmsArf.compute_kcda_cdas` and `build_kcda_arf_table` no longer return
+  `cda_acres`. It held the basin's area units (square miles or square kilometers), not
+  acres. Use `cda` for the same values, or `cda_ac` for acres.
 
 ### Fixed
 
@@ -40,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Frequency Based Hypothetical met files with empty `Subbasin:` blocks) and preserves
   the line break before `End:` in per-subbasin updates. Previously, the global fallback
   was unreachable when empty `Subbasin:` blocks existed (`depths_modified == 0`).
+  Only table subbasins that are in the met file count toward the mean, and a call that
+  changes no depths logs a warning.
 - `HmsArf.lookup_arf_from_dar` is continuous at the first positive curve point: when
   the first knot area is positive, the curve is anchored at `(0, 1.0)` and interpolated
   linearly to its first point (explicit zero-area knots are preserved as given).

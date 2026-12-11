@@ -86,7 +86,7 @@ class TestComputeKcdaCdas:
     def test_returns_dataframe_with_expected_columns(self):
         from hms_commander import HmsArf
         result = HmsArf.compute_kcda_cdas(BASIN_FILE, [KNOWN_JUNCTION])
-        for col in ('junction', 'cda_acres', 'subbasin_count', 'upstream_subbasins'):
+        for col in ('junction', 'cda', 'subbasin_count', 'upstream_subbasins'):
             assert col in result.columns, f"Missing column: {col}"
 
     def test_cda_matches_known_junction(self):
@@ -96,7 +96,7 @@ class TestComputeKcdaCdas:
         row = result.iloc[0]
         assert row['junction'] == KNOWN_JUNCTION
         assert row['subbasin_count'] == 1
-        assert abs(row['cda_acres'] - KNOWN_JUNCTION_CDA) < 1e-6
+        assert abs(row['cda'] - KNOWN_JUNCTION_CDA) < 1e-6
 
     def test_upstream_subbasins_contains_expected_subbasin(self):
         from hms_commander import HmsArf
@@ -110,7 +110,7 @@ class TestComputeKcdaCdas:
         junctions = [KNOWN_JUNCTION]
         result = HmsArf.compute_kcda_cdas(BASIN_FILE, junctions)
         assert len(result) == len(junctions)
-        assert (result['cda_acres'] > 0).all()
+        assert (result['cda'] > 0).all()
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +174,7 @@ class TestBuildKcdaArfTable:
     def test_returns_dataframe_with_arf_columns(self):
         from hms_commander import HmsArf
         result = HmsArf.build_kcda_arf_table(BASIN_FILE, [KNOWN_JUNCTION], DAR_CURVE)
-        for col in ('junction', 'cda_acres', 'arf', 'a14_dar_multiplier'):
+        for col in ('junction', 'cda', 'arf', 'a14_dar_multiplier'):
             assert col in result.columns
 
     def test_arf_and_multiplier_are_equal(self):
@@ -184,12 +184,12 @@ class TestBuildKcdaArfTable:
         np.testing.assert_array_equal(result['arf'].values, result['a14_dar_multiplier'].values)
 
     def test_sorted_by_cda_ascending(self):
-        """Result must be sorted ascending by cda_acres."""
+        """Result must be sorted ascending by cda."""
         from hms_commander import HmsArf
         # Use two junctions: the known small one + a larger one if available.
         # At minimum, a single-row result is trivially sorted.
         result = HmsArf.build_kcda_arf_table(BASIN_FILE, [KNOWN_JUNCTION], DAR_CURVE)
-        cdas = result['cda_acres'].tolist()
+        cdas = result['cda'].tolist()
         assert cdas == sorted(cdas)
 
     def test_arf_within_valid_range(self):
@@ -322,6 +322,22 @@ class TestApplyArfTableGlobalFallback:
         assert depths == pytest.approx(expected, abs=1e-9)
         assert _read_subbasin_blocks_depths(tmp_met) == []
 
+    def test_subbasins_outside_the_met_file_do_not_change_the_mean(self, tmp_met):
+        from hms_commander import HmsArf
+
+        result = HmsArf.apply_arf(tmp_met, arf_table={**self.ARF_TABLE, "not in this met": 0.10})
+
+        assert result["changes"][0]["arf"] == pytest.approx(0.92)
+        assert result["subbasins_updated"] == len(self.ARF_TABLE)
+
+    def test_table_without_a_matching_subbasin_changes_nothing(self, tmp_met):
+        from hms_commander import HmsArf
+
+        before = tmp_met.read_text(encoding="utf-8")
+        result = HmsArf.apply_arf(tmp_met, arf_table={"elsewhere": 0.5})
+        assert result["depths_modified"] == 0
+        assert tmp_met.read_text(encoding="utf-8") == before
+
     def test_dataframe_table_matches_dict_table(self, tmp_met, tmp_path):
         import pandas as pd
         from hms_commander import HmsArf
@@ -424,14 +440,14 @@ class TestLookupArfFromDarContinuity:
 
 
 class TestComputeKcdaCdasUnits:
-    """CDA columns must state their units; cda_acres stays the legacy alias."""
+    """CDA columns must state their units; no column may claim acres for model units."""
 
     def test_english_unit_columns(self):
         from hms_commander import HmsArf
         row = HmsArf.compute_kcda_cdas(BASIN_FILE, [KNOWN_JUNCTION]).iloc[0]
         assert row["area_unit"] == "sq mi"
         assert row["cda"] == pytest.approx(KNOWN_JUNCTION_CDA)
-        assert row["cda_acres"] == pytest.approx(KNOWN_JUNCTION_CDA)  # legacy alias
+        assert "cda_acres" not in row.index
         assert row["cda_sqmi"] == pytest.approx(KNOWN_JUNCTION_CDA)
         assert row["cda_ac"] == pytest.approx(KNOWN_JUNCTION_CDA * 640.0)
 

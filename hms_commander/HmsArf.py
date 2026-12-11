@@ -141,7 +141,7 @@ class HmsArf:
         contains ``Depth:`` lines is updated with its own ARF scalar.  When no
         listed subbasin block has ``Depth:`` lines (including met files whose
         ``Subbasin:`` blocks are empty), every ``Depth:`` line in the file is
-        scaled by the mean of the table's ARF values instead.
+        scaled by the mean ARF of the table subbasins that are in the met file.
 
         Parameters
         ----------
@@ -293,8 +293,6 @@ class HmsArf:
         depth_matches = list(re.finditer(depth_pattern, content, re.MULTILINE))
 
         if depth_matches and arf_dict:
-            mean_arf = sum(arf_dict.values()) / len(arf_dict)
-
             subbasin_pattern = r'Subbasin:\s*(.+?)\n(.*?)End:'
             subbasin_matches = list(re.finditer(subbasin_pattern, content, re.DOTALL))
             has_any_subbasin_depths = any(
@@ -336,19 +334,34 @@ class HmsArf:
                 # Global fallback: no Subbasin: block in this met file carries
                 # per-subbasin Depth: lines (for example Frequency Based Hypothetical
                 # met files whose Subbasin: blocks are empty), so scale the global
-                # Depth: lines by the mean ARF.
-                subbasins_skipped = 0
-                for dm in reversed(depth_matches):
-                    old_val = float(dm.group(2))
-                    new_val = old_val * mean_arf
-                    content = content[:dm.start(2)] + f"{new_val:.4f}" + content[dm.end(2):]
+                # Depth: lines by the mean ARF.  Table rows for subbasins that
+                # are not in this met file do not count toward the mean.
+                met_names = [m.group(1).strip() for m in subbasin_matches]
+                if met_names:
+                    applied = {n: arf_dict[n] for n in met_names if n in arf_dict}
+                    subbasins_skipped = len(met_names) - len(applied)
+                else:
+                    applied = arf_dict
 
-                changes.append({
-                    'subbasin': 'all (global)',
-                    'arf': mean_arf,
-                    'depths_modified': len(depth_matches),
-                })
-                subbasins_updated = len(arf_dict)
+                if applied:
+                    mean_arf = sum(applied.values()) / len(applied)
+                    for dm in reversed(depth_matches):
+                        old_val = float(dm.group(2))
+                        new_val = old_val * mean_arf
+                        content = content[:dm.start(2)] + f"{new_val:.4f}" + content[dm.end(2):]
+
+                    changes.append({
+                        'subbasin': 'all (global)',
+                        'arf': mean_arf,
+                        'depths_modified': len(depth_matches),
+                    })
+                    subbasins_updated = len(applied)
+
+        if not changes:
+            logger.warning(
+                f"No precipitation depths changed in {met_path.name}: no Depth: line "
+                "belongs to a subbasin in the ARF table"
+            )
 
         HmsFileParser.write_file(met_path, content)
         logger.info(
@@ -390,9 +403,6 @@ class HmsArf:
         Returns:
             DataFrame with columns:
             - junction: KCDA junction name
-            - cda_acres: legacy name for ``cda``.  Despite the name this is in
-              the model's area units (sq mi for English, km² for Metric), *not*
-              acres; kept unchanged for existing callers.
             - subbasin_count: number of upstream subbasins
             - upstream_subbasins: list of upstream subbasin names
             - cda: contributing drainage area in the model's area units
@@ -435,7 +445,6 @@ class HmsArf:
             )
             rows.append({
                 'junction': junction,
-                'cda_acres': cda,
                 'subbasin_count': len(upstream_subs),
                 'upstream_subbasins': upstream_subs,
                 'cda': cda,
@@ -545,7 +554,7 @@ class HmsArf:
 
         Returns:
             DataFrame sorted ascending by CDA with columns:
-            - the ``compute_kcda_cdas`` columns (``junction``, ``cda_acres``,
+            - the ``compute_kcda_cdas`` columns (``junction``,
               ``subbasin_count``, ``upstream_subbasins``, ``cda``,
               ``area_unit``, ``cda_sqmi``, ``cda_ac``).  The DAR curve is
               looked up at ``cda``, in the model's area units, so give the
