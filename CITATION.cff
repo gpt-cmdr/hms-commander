@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use hms-commander in your work, please cite it using the metadata below."
+type: software
+title: "hms-commander: A Python library for automating HEC-HMS"
+abstract: >-
+  hms-commander is a Python library for automating HEC-HMS: reading and editing
+  project, basin, meteorologic, control, gage and run files, executing
+  simulations, reading HEC-DSS results, geospatial processing, and HMS-to-RAS
+  workflows.
+authors:
+  - given-names: "William M."
+    family-names: Katzenmeyer
+    affiliation: CLB Engineering Corporation
+    orcid: "https://orcid.org/0009-0009-3288-8204"
+version: "0.6.1"
+date-released: "2026-12-03"
+license: MIT
+repository-code: "https://github.com/gpt-cmdr/hms-commander"
+url: "https://gpt-cmdr.github.io/hms-commander/"
+keywords:
+  - HEC-HMS
+  - hydrology
+  - hydrologic modeling
+  - water resources
+  - HEC-DSS
+  - automation
