@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from fractions import Fraction
 
 import pytest
 
@@ -94,6 +95,8 @@ def test_no_admissible_steps_warns_and_falls_back(k_hours, x, dt_minutes, expect
         (-1.0, 0.2, 5.0),
         (1.0, -0.1, 5.0),
         (1.0, 0.500000000001, 60.0),
+        (1.0, Fraction(1, 2) + Fraction(1, 10**20), 60.0),
+        (1.0, Fraction(-1, 10**20), 60.0),
         (4.0, 0.6, 5.0),
         (1.0, 0.2, 0.0),
         (math.inf, 0.2, 5.0),

@@ -1413,23 +1413,28 @@ class HmsBasinBuilder:
             >>> HmsBasinBuilder.compute_safe_muskingum_steps(4.0, 0.2, 5)
             48
         """
-        for param_name, raw in (("k_hours", k_hours), ("x", x), ("dt_minutes", dt_minutes)):
+        def _to_exact_fraction(raw: Any, param_name: str) -> Fraction:
             if isinstance(raw, bool) or not isinstance(raw, numbers.Real):
                 raise ValueError(f"{param_name} must be a real number, got {raw!r}")
+            if isinstance(raw, numbers.Rational):
+                return Fraction(raw.numerator, raw.denominator)
+            raw_float = float(raw)
+            if not math.isfinite(raw_float):
+                raise ValueError(f"{param_name} must be finite, got {raw!r}")
+            return Fraction(str(raw_float))
 
-        k_val = float(k_hours)
-        x_val = float(x)
-        dt_val = float(dt_minutes)
-        if not math.isfinite(k_val) or k_val <= 0:
+        k_frac = _to_exact_fraction(k_hours, "k_hours")
+        x_frac = _to_exact_fraction(x, "x")
+        dt_frac = _to_exact_fraction(dt_minutes, "dt_minutes")
+
+        if k_frac <= 0:
             raise ValueError(f"k_hours must be positive and finite, got {k_hours!r}")
-        if not math.isfinite(dt_val) or dt_val <= 0:
+        if dt_frac <= 0:
             raise ValueError(f"dt_minutes must be positive and finite, got {dt_minutes!r}")
-        if not math.isfinite(x_val) or not (0.0 <= x_val <= 0.5):
+        if not (0 <= x_frac <= Fraction(1, 2)):
             raise ValueError(f"x must be finite and in [0, 0.5], got {x!r}")
 
-        k_min_frac = Fraction(str(k_val)) * 60
-        x_frac = Fraction(str(x_val))
-        dt_frac = Fraction(str(dt_val))
+        k_min_frac = k_frac * 60
 
         lo_frac = (2 * k_min_frac * x_frac) / dt_frac
         hi_frac = (2 * k_min_frac * (1 - x_frac)) / dt_frac
@@ -1452,8 +1457,8 @@ class HmsBasinBuilder:
         logger.warning(
             f"No Muskingum sub-reach count in "
             f"[{HmsBasinBuilder.MUSKINGUM_MIN_STEPS}, {HmsBasinBuilder.MUSKINGUM_MAX_STEPS}] "
-            f"keeps all routing weights non-negative for K={k_val:g} hr, X={x_val:g}, "
-            f"dt={dt_val:g} min (stable range {_fmt_frac(lo_frac)} <= N <= "
+            f"keeps all routing weights non-negative for K={k_hours} hr, X={x}, "
+            f"dt={dt_minutes} min (stable range {_fmt_frac(lo_frac)} <= N <= "
             f"{_fmt_frac(hi_frac)}); using N={target}"
         )
         return target
