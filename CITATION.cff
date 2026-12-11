@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: >-
+  If you use HMS Commander, please consider citing the library. Citations
+  recognize HMS Commander and its contributors and support continued
+  open-source development.
+title: HMS Commander
+type: software
+authors:
+  - family-names: Katzenmeyer
+    given-names: William M.
+    affiliation: CLB Engineering Corporation
+    orcid: https://orcid.org/0009-0009-3288-8204
+abstract: >-
+  HMS Commander is an open-source Python library for reproducible HEC-HMS
+  automation, project inspection, execution, and results analysis.
+version: 0.6.1
+date-released: "2026-12-03"
+license: MIT
+repository-code: https://github.com/gpt-cmdr/hms-commander
+url: https://rascommander.info/hms/
+keywords:
+  - HEC-HMS
+  - hydrologic modeling
+  - Python
+  - automation
+  - reproducible workflows

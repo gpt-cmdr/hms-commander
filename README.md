@@ -304,7 +304,7 @@ HmsDss.extract_hms_results("results.dss", result_type="flow")
 
 **For Engineering Firms:** Need a technology partner for your next H&H proposal or joint venture? CLB Engineering brings unmatched HEC-HMS automation expertise. With the hms-commander and ras-commander libraries, CLB can dramatically accelerate model development, calibration, and QA/QC workflows. Partner with the engineers who wrote the automation.
 
-**Building on HMS Commander?** If you are building products or workflows on top of hms-commander, please cite the library and provide a link to the [GitHub repository](https://github.com/gpt-cmdr/hms-commander). Acknowledgment of CLB Engineering Corporation as the library's creator is appreciated.
+**Building on HMS Commander?** If you are building products or workflows on top of hms-commander, please cite the library (see [CITATION.cff](https://github.com/gpt-cmdr/hms-commander/blob/main/CITATION.cff)) and provide a link to the [GitHub repository](https://github.com/gpt-cmdr/hms-commander). Acknowledgment of CLB Engineering Corporation as the library's creator is appreciated.
 
 ## Author
 
