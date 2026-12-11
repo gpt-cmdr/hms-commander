@@ -56,6 +56,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `write_timeseries` examples in `docs/data_formats/` use its `times`/`values`
   arguments, and the `create_dss_pathname` example in `docs/user_guide/dss_operations.md`
   uses `data_type`.
+- `FrequencyStorm.generate_hyetograph` and `generate_from_ddf` changed the nested
+  depth-duration values when `peak_position_pct` was not 67. The peak shift dropped blocks
+  at one end of the storm, filled the other end with a constant, and rescaled. Every
+  sub-duration maximum of the 24-hour, 5-minute storm was 1.3 to 1.8 percent low at 25, 33
+  and 50 percent, and 1.2 percent high at 75 percent. The blocks are now rearranged around
+  the new peak with the HMS alternating-block order. Storms at the default 67 percent do not
+  change.
 
 ## [0.6.1] - 2026-12-03
 
