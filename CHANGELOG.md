@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `HmsTauDEM.dinfflowdir` and `HmsTauDEM.dinfdistdown` step wrappers. `dinfflowdir`
+  runs on taudem-fast in `auto` mode; `dinfdistdown` (HAND: `stat_method="min",
+  dist_method="v"`) runs on C++ TauDEM.
+- `threads=` on HmsTauDEM steps and `run_standard_delineation`: a positive integer, or
+  `"mpi_processes"` to use the MPI process count, sets `RAYON_NUM_THREADS` for
+  taudem-fast processes. A caller's own `RAYON_NUM_THREADS` wins. The default (`None`)
+  sets nothing, as before.
+- The TauDEM run report lists each step's engine and reason under `step_engines`.
 - `HmsBasinBuilder.compute_safe_muskingum_steps(k_hours, x, dt_minutes)` chooses a
   Muskingum sub-reach count `N` in `[1, 100]` (HEC-HMS 4.13's permitted range) with
   `2KX/dt <= N <= 2K(1-X)/dt`, the range in which all three routing weights are
@@ -35,6 +43,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `HmsTauDEM` `auto` mode no longer runs taudem-fast on raster inputs it misreads.
+  `taudem_fast_input_incompatibility` checks each existing input's TIFF header: not a
+  TIFF, compression other than none/LZW/Deflate, georeferencing outside the GeoTIFF
+  tags (for example a `.tfw` world file) or an `.aux.xml` geotransform sends the step
+  to C++ TauDEM, with the reason in `engine_reason`. taudem-fast 0.1.2 and earlier
+  exit 0 on a `.tfw`-georeferenced GeoTIFF and write outputs on the wrong grid
+  (gpt-cmdr/TauDEM-fast#14). `resolve_engine(check_inputs=False)` turns the check off.
 - `HmsArf.apply_arf(arf_table=...)` scales every global `Depth:` line by the mean ARF
   when no `Subbasin:` block anywhere in the met file carries `Depth:` lines (such as
   Frequency Based Hypothetical met files with empty `Subbasin:` blocks) and preserves
