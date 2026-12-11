@@ -36,6 +36,31 @@ starts no MPI launcher. A `streamnet` call without outlets receives
 `--emulate-ranks mpi_processes`, so its link numbering matches
 `mpiexec -n mpi_processes streamnet`.
 
+`dinfflowdir` and `dinfdistdown` have public step wrappers like the D8 tools.
+`dinfflowdir` runs on taudem-fast in `auto` mode; `dinfdistdown` is C++ only.
+Height Above Nearest Drainage (HAND) is `dinfdistdown(..., stat_method="min",
+dist_method="v")`; the defaults are TauDEM's own (`ave`, `h`).
+
+taudem-fast uses every core unless told otherwise. Pass `threads=N` to a step
+or to `run_standard_delineation` to set `RAYON_NUM_THREADS=N` for each
+taudem-fast process, or `threads="mpi_processes"` to use the `mpi_processes`
+count. A `RAYON_NUM_THREADS` already set in `env` or the environment wins. The
+default, `threads=None`, sets nothing. Each taudem-fast step records `threads`
+and `threads_source`.
+
+In `auto` mode, before choosing taudem-fast, each existing raster input is
+checked with `HmsTauDEM.taudem_fast_input_incompatibility`. It reads only the
+TIFF header and first directory: the input must be a TIFF or BigTIFF, with no,
+LZW or Deflate compression, with its georeferencing in the GeoTIFF tags, and
+no `.aux.xml` sidecar may override the geotransform. Otherwise the step runs on
+C++ TauDEM, whose GDAL reader also reads `.tfw` world files and `.aux.xml`.
+taudem-fast 0.1.2 and earlier exit 0 on a GeoTIFF georeferenced by a `.tfw`
+and write outputs on the wrong grid
+([TauDEM-fast#14](https://github.com/gpt-cmdr/TauDEM-fast/issues/14)). The
+step's `engine_reason` and the run report's `step_engines` say why.
+`engine="taudem-fast"` skips the fallback and logs a warning;
+`resolve_engine(..., check_inputs=False)` disables the check.
+
 On the Logan DEM from [TauDEM's test data](https://github.com/dtarb/TauDEM-Test-Data),
 taudem-fast 0.1.0 and C++ TauDEM wrote identical filled DEM, D8 direction,
 slope, contributing-area and stream rasters. A standard delineation in `auto`
