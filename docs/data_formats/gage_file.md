@@ -314,17 +314,18 @@ print(df)
 import pandas as pd
 from datetime import datetime
 
-# Create precipitation data
-dates = pd.date_range(start='2020-01-01', periods=96, freq='15min')
+# Create precipitation data (end-of-period stamps, regular 15-minute interval)
+dates = pd.date_range(start='2020-01-01 00:15', periods=96, freq='15min')
 values = [0.1, 0.2, 0.5, ...] # 96 values
-df = pd.DataFrame({'Value': values}, index=dates)
 
 # Write to DSS
 HmsDss.write_timeseries(
     dss_file="new_precip.dss",
     pathname="/BASIN/GAGE1/PRECIP-INC/01JAN2020/15MIN/SYNTHETIC/",
-    data=df,
-    units="IN"
+    times=dates,
+    values=values,
+    units="IN",
+    data_type="PER-CUM",
 )
 ```
 

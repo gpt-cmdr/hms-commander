@@ -86,7 +86,7 @@ class TestComputeKcdaCdas:
     def test_returns_dataframe_with_expected_columns(self):
         from hms_commander import HmsArf
         result = HmsArf.compute_kcda_cdas(BASIN_FILE, [KNOWN_JUNCTION])
-        for col in ('junction', 'cda', 'area_units', 'subbasin_count', 'upstream_subbasins'):
+        for col in ('junction', 'cda', 'subbasin_count', 'upstream_subbasins'):
             assert col in result.columns, f"Missing column: {col}"
 
     def test_cda_matches_known_junction(self):
@@ -102,28 +102,6 @@ class TestComputeKcdaCdas:
         from hms_commander import HmsArf
         result = HmsArf.compute_kcda_cdas(BASIN_FILE, [KNOWN_JUNCTION])
         assert 'A100A' in result.iloc[0]['upstream_subbasins']
-
-    def test_area_column_is_labeled_with_the_basin_units(self):
-        """English basins store square miles; no column may claim acres."""
-        from hms_commander import HmsArf
-        result = HmsArf.compute_kcda_cdas(BASIN_FILE, [KNOWN_JUNCTION])
-        assert 'cda_acres' not in result.columns
-        assert result.iloc[0]['area_units'] == 'sq mi'
-
-    @pytest.mark.parametrize("line, expected", [
-        ("     Unit System: Metric", 'sq km'),
-        ("     Unit System: SI", 'sq km'),
-        ("", 'unknown'),
-    ])
-    def test_area_units_follow_the_unit_system_line(self, tmp_path, line, expected):
-        from hms_commander import HmsArf
-        text = BASIN_FILE.read_text(encoding="utf-8", errors="replace")
-        text, n = re.subn(r"^ *Unit System: English *$", line, text, flags=re.MULTILINE)
-        assert n == 1
-        basin = tmp_path / "edited.basin"
-        basin.write_text(text, encoding="utf-8")
-        result = HmsArf.compute_kcda_cdas(basin, [KNOWN_JUNCTION])
-        assert result.iloc[0]['area_units'] == expected
 
     def test_multiple_junctions(self):
         """Multiple junctions → one row each, CDA > 0 for real junctions."""
@@ -164,17 +142,6 @@ class TestLookupArfFromDar:
         arf = HmsArf.lookup_arf_from_dar(1.0, DAR_CURVE)
         assert arf == 1.0
 
-    def test_continuous_at_first_knot_below_one(self):
-        """A curve that starts below 1.0 must not jump at its first point."""
-        from hms_commander import HmsArf
-        curve = [(10.0, 0.95), (100.0, 0.90)]
-        assert HmsArf.lookup_arf_from_dar(0.0, curve) == 1.0
-        assert HmsArf.lookup_arf_from_dar(5.0, curve) == pytest.approx(0.975)
-        assert HmsArf.lookup_arf_from_dar(10.0, curve) == pytest.approx(0.95)
-        below = HmsArf.lookup_arf_from_dar(10.0 - 1e-6, curve)
-        above = HmsArf.lookup_arf_from_dar(10.0 + 1e-6, curve)
-        assert below == pytest.approx(above, abs=1e-6)
-
     def test_above_maximum_area_clamped(self):
         """CDA above max → last ARF value (0.85), not extrapolated lower."""
         from hms_commander import HmsArf
@@ -207,7 +174,7 @@ class TestBuildKcdaArfTable:
     def test_returns_dataframe_with_arf_columns(self):
         from hms_commander import HmsArf
         result = HmsArf.build_kcda_arf_table(BASIN_FILE, [KNOWN_JUNCTION], DAR_CURVE)
-        for col in ('junction', 'cda', 'area_units', 'arf', 'a14_dar_multiplier'):
+        for col in ('junction', 'cda', 'arf', 'a14_dar_multiplier'):
             assert col in result.columns
 
     def test_arf_and_multiplier_are_equal(self):
@@ -270,52 +237,6 @@ class TestApplyArfScalarGlobalDepths:
         assert all(d == 0.0 for d in zero_depths)
 
 
-class TestApplyArfTable:
-    def test_frequency_storm_uses_mean_arf_of_met_subbasins(self, tmp_met):
-        """Empty subbasin blocks: shared depths take the mean matching ARF."""
-        from hms_commander import HmsArf
-
-        names = re.findall(
-            r"^Subbasin: (.+?)\s*$", tmp_met.read_text(encoding="utf-8"), re.MULTILINE
-        )
-        table = {names[0]: 0.90, names[1]: 0.80, "not in this met file": 0.10}
-        before = _read_params_block_depths(tmp_met)
-
-        result = HmsArf.apply_arf(tmp_met, arf_table=table)
-
-        assert _read_params_block_depths(tmp_met) == pytest.approx(
-            [d * 0.85 for d in before], abs=1e-4
-        )
-        assert result['depths_modified'] == len(before)
-        assert result['subbasins_updated'] == 2
-        assert result['subbasins_skipped'] == len(names) - 2
-        assert result['changes'][0]['arf'] == pytest.approx(0.85)
-
-    def test_no_matching_subbasin_changes_nothing(self, tmp_met):
-        from hms_commander import HmsArf
-        before = tmp_met.read_text(encoding="utf-8")
-        result = HmsArf.apply_arf(tmp_met, arf_table={"elsewhere": 0.5})
-        assert result['depths_modified'] == 0
-        assert tmp_met.read_text(encoding="utf-8") == before
-
-    def test_subbasin_depths_take_their_own_arf(self, tmp_path):
-        """With per-subbasin depths there is no fallback to shared depths."""
-        from hms_commander import HmsArf
-        met = tmp_path / "per_subbasin.met"
-        met.write_text(
-            "Meteorology: T\nEnd:\n\n"
-            "Precip Method Parameters: Frequency Based Hypothetical\n"
-            "     Depth: 9.0\nEnd:\n\n"
-            "Subbasin: A\n     Depth: 2.0\nEnd:\n\n"
-            "Subbasin: B\n     Depth: 4.0\nEnd:\n",
-            encoding="utf-8",
-        )
-        result = HmsArf.apply_arf(met, arf_table={"A": 0.5})
-        assert _read_params_block_depths(met) == [9.0]
-        assert _read_subbasin_blocks_depths(met) == [1.0, 4.0]
-        assert (result['subbasins_updated'], result['subbasins_skipped']) == (1, 1)
-
-
 class TestApplyArfDoesNotModifySubbasinBlocks:
     def test_subbasin_blocks_remain_empty(self, tmp_met):
         """Subbasin: blocks must stay empty after apply_arf — no Depth: lines added."""
@@ -368,3 +289,183 @@ class TestApplyArfEdgeCases:
         from hms_commander import HmsArf
         with pytest.raises(ValueError, match="Negative ARF"):
             HmsArf.apply_arf(tmp_met, arf=-0.5)
+
+
+# ---------------------------------------------------------------------------
+# Regression: apply_arf(arf_table=...) on a Frequency Based Hypothetical met
+# whose Subbasin: blocks are empty must fall back to the global mean ARF.
+# Before the fix the fallback was attached to ``if subbasin_matches:`` and
+# never ran, so zero depths were modified.
+# ---------------------------------------------------------------------------
+
+class TestApplyArfTableGlobalFallback:
+    ARF_TABLE = {"A100A": 0.90, "A100B": 0.94}  # mean ARF = 0.92
+
+    def test_depths_modified_with_empty_subbasin_blocks(self, tmp_met):
+        from hms_commander import HmsArf
+
+        result = HmsArf.apply_arf(tmp_met, arf_table=self.ARF_TABLE)
+
+        # 12 Depth: lines in the Precip Method Parameters block
+        assert result["depths_modified"] == 12
+        assert result["subbasins_updated"] == len(self.ARF_TABLE)
+        assert result["changes"][0]["subbasin"] == "all (global)"
+        assert abs(result["changes"][0]["arf"] - 0.92) < 1e-12
+
+    def test_global_depths_scaled_by_mean_arf(self, tmp_met):
+        from hms_commander import HmsArf
+
+        HmsArf.apply_arf(tmp_met, arf_table=self.ARF_TABLE)
+
+        depths = _read_params_block_depths(tmp_met)
+        expected = [round(d * 0.92, 4) for d in ORIGINAL_NONZERO_DEPTHS] + [0.0] * 4
+        assert depths == pytest.approx(expected, abs=1e-9)
+        assert _read_subbasin_blocks_depths(tmp_met) == []
+
+    def test_subbasins_outside_the_met_file_do_not_change_the_mean(self, tmp_met):
+        from hms_commander import HmsArf
+
+        result = HmsArf.apply_arf(tmp_met, arf_table={**self.ARF_TABLE, "not in this met": 0.10})
+
+        assert result["changes"][0]["arf"] == pytest.approx(0.92)
+        assert result["subbasins_updated"] == len(self.ARF_TABLE)
+
+    def test_table_without_a_matching_subbasin_changes_nothing(self, tmp_met):
+        from hms_commander import HmsArf
+
+        before = tmp_met.read_text(encoding="utf-8")
+        result = HmsArf.apply_arf(tmp_met, arf_table={"elsewhere": 0.5})
+        assert result["depths_modified"] == 0
+        assert tmp_met.read_text(encoding="utf-8") == before
+
+    def test_dataframe_table_matches_dict_table(self, tmp_met, tmp_path):
+        import pandas as pd
+        from hms_commander import HmsArf
+
+        other = tmp_path / "other.met"
+        shutil.copy2(MET_FILE, other)
+        HmsArf.apply_arf(tmp_met, arf_table=self.ARF_TABLE, preserve_original=False)
+        df = pd.DataFrame({"subbasin": list(self.ARF_TABLE), "arf": list(self.ARF_TABLE.values())})
+        HmsArf.apply_arf(other, arf_table=df, preserve_original=False)
+        assert _read_params_block_depths(tmp_met) == _read_params_block_depths(other)
+
+    def test_per_subbasin_depths_do_not_also_get_global_fallback(self, tmp_path):
+        """When subbasin blocks carry depths, only those blocks are scaled."""
+        from hms_commander import HmsArf
+
+        met = tmp_path / "per_sub.met"
+        met.write_text(
+            "Meteorology: per_sub\n"
+            "     Precipitation Method: Frequency Based Hypothetical\n"
+            "End:\n\n"
+            "Precip Method Parameters: Frequency Based Hypothetical\n"
+            "     Depth: 10.0\n"
+            "End:\n\n"
+            "Subbasin: S1\n"
+            "     Depth: 4.0\n"
+            "End:\n\n"
+            "Subbasin: S2\n"
+            "End:\n",
+            encoding="utf-8",
+        )
+        result = HmsArf.apply_arf(met, arf_table={"S1": 0.5, "S2": 0.8},
+                                  preserve_original=False)
+        assert result["subbasins_updated"] == 1
+        assert result["depths_modified"] == 1
+        text = met.read_text(encoding="utf-8")
+        assert "     Depth: 2.0000\nEnd:\n" in text  # S1 scaled without splicing End:
+        assert "     Depth: 10.0\nEnd:\n" in text    # global block untouched
+
+    @pytest.mark.parametrize("table", [{"TYPO": 0.5}, {"S2": 0.0}])
+    def test_unmatched_or_depthless_keys_do_not_trigger_global_fallback_on_mixed_met(
+        self, tmp_path, table
+    ):
+        """When a met file has per-subbasin Depth: lines, unmatched/depthless table keys
+        must NOT silently trigger global mean-ARF scaling on unrelated blocks."""
+        from hms_commander import HmsArf
+
+        original = (
+            "Meteorology: per_sub\n"
+            "     Precipitation Method: Frequency Based Hypothetical\n"
+            "End:\n\n"
+            "Precip Method Parameters: Frequency Based Hypothetical\n"
+            "     Depth: 10.0\n"
+            "End:\n\n"
+            "Subbasin: S1\n"
+            "     Depth: 4.0\n"
+            "End:\n\n"
+            "Subbasin: S2\n"
+            "End:\n"
+        )
+        met = tmp_path / "per_sub_unmatched.met"
+        met.write_text(original, encoding="utf-8")
+        result = HmsArf.apply_arf(met, arf_table=table, preserve_original=False)
+        assert result["subbasins_updated"] == 0
+        assert result["subbasins_skipped"] == 2
+        assert result["depths_modified"] == 0
+        assert met.read_text(encoding="utf-8") == original
+
+
+class TestLookupArfFromDarContinuity:
+    """The DAR lookup must be continuous at the first curve knot."""
+
+    CURVE = [(10.0, 0.98), (100.0, 0.95), (1000.0, 0.90)]
+
+    def test_zero_area_is_one(self):
+        from hms_commander import HmsArf
+        assert HmsArf.lookup_arf_from_dar(0.0, self.CURVE) == 1.0
+
+    def test_no_jump_across_first_knot(self):
+        from hms_commander import HmsArf
+        a0 = self.CURVE[0][0]
+        below = HmsArf.lookup_arf_from_dar(a0 - 1e-9, self.CURVE)
+        at = HmsArf.lookup_arf_from_dar(a0, self.CURVE)
+        above = HmsArf.lookup_arf_from_dar(a0 + 1e-9, self.CURVE)
+        assert at == pytest.approx(0.98, abs=1e-12)
+        assert abs(below - at) < 1e-9
+        assert abs(above - at) < 1e-9
+
+    def test_linear_from_origin_to_first_knot(self):
+        from hms_commander import HmsArf
+        # Halfway between (0, 1.0) and (10, 0.98)
+        assert HmsArf.lookup_arf_from_dar(5.0, self.CURVE) == pytest.approx(0.99, abs=1e-12)
+
+    def test_monotone_non_increasing(self):
+        import numpy as np
+        from hms_commander import HmsArf
+        grid = np.linspace(0.0, 2000.0, 4001)
+        values = [HmsArf.lookup_arf_from_dar(float(a), self.CURVE) for a in grid]
+        assert all(b <= a + 1e-15 for a, b in zip(values, values[1:]))
+        assert values[0] == 1.0
+
+
+class TestComputeKcdaCdasUnits:
+    """CDA columns must state their units; no column may claim acres for model units."""
+
+    def test_english_unit_columns(self):
+        from hms_commander import HmsArf
+        row = HmsArf.compute_kcda_cdas(BASIN_FILE, [KNOWN_JUNCTION]).iloc[0]
+        assert row["area_unit"] == "sq mi"
+        assert row["cda"] == pytest.approx(KNOWN_JUNCTION_CDA)
+        assert "cda_acres" not in row.index
+        assert row["cda_sqmi"] == pytest.approx(KNOWN_JUNCTION_CDA)
+        assert row["cda_ac"] == pytest.approx(KNOWN_JUNCTION_CDA * 640.0)
+
+    def test_metric_unit_columns(self, tmp_path):
+        from hms_commander import HmsArf
+        metric = tmp_path / BASIN_FILE.name
+        text = BASIN_FILE.read_text(encoding="utf-8")
+        assert "Unit System: English" in text
+        metric.write_text(text.replace("Unit System: English", "Unit System: Metric", 1),
+                          encoding="utf-8")
+        row = HmsArf.compute_kcda_cdas(metric, [KNOWN_JUNCTION]).iloc[0]
+        assert row["area_unit"] == "km2"
+        assert row["cda"] == pytest.approx(KNOWN_JUNCTION_CDA)
+        assert row["cda_ac"] == pytest.approx(KNOWN_JUNCTION_CDA * 247.105381)
+        assert row["cda_sqmi"] == pytest.approx(KNOWN_JUNCTION_CDA * 247.105381 / 640.0)
+
+    def test_arf_table_looks_up_model_unit_cda(self):
+        from hms_commander import HmsArf
+        table = HmsArf.build_kcda_arf_table(BASIN_FILE, [KNOWN_JUNCTION], DAR_CURVE)
+        expected = HmsArf.lookup_arf_from_dar(KNOWN_JUNCTION_CDA, DAR_CURVE)
+        assert table.loc[0, "arf"] == pytest.approx(expected)

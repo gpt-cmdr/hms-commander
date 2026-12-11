@@ -122,7 +122,7 @@ print(parts)
 path = HmsDss.create_dss_pathname(
     basin="MYBASIN",
     element="OUTLET",
-    param_type="FLOW",
+    data_type="FLOW",
     interval="1HOUR"
 )
 ```

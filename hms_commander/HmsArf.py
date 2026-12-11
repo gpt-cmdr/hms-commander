@@ -54,9 +54,6 @@ class HmsArf:
     )
     _DEPTH_LINE = re.compile(r'^(\s*Depth:\s*)([\d.]+)\s*$', re.MULTILINE)
 
-    # Subbasin area units written by HEC-HMS for each basin unit system
-    _AREA_UNITS = {'english': 'sq mi', 'metric': 'sq km', 'si': 'sq km'}
-
     @staticmethod
     @log_call
     def validate_arf_table(
@@ -142,11 +139,9 @@ class HmsArf:
         **Mode 2 – Per-subbasin table** (met files with per-subbasin depth lines):
         Pass ``arf_table`` as a dict or DataFrame.  Each subbasin block that
         contains ``Depth:`` lines is updated with its own ARF scalar.  When no
-        subbasin block has depths (the usual "Frequency Based Hypothetical"
-        layout), the storm has one shared set of depths, so every ``Depth:``
-        line is multiplied by the mean ARF of the table subbasins that are in
-        the met file.  A warning reports this fallback.  Use one ARF per met
-        file (Mode 1) when subbasins need different reductions.
+        listed subbasin block has ``Depth:`` lines (including met files whose
+        ``Subbasin:`` blocks are empty), every ``Depth:`` line in the file is
+        scaled by the mean ARF of the table subbasins that are in the met file.
 
         Parameters
         ----------
@@ -169,8 +164,7 @@ class HmsArf:
         -------
         dict
             Summary with keys:
-            - subbasins_updated: int — subbasins whose ARF was applied; in the
-              global fallback, the subbasins that contributed to the mean ARF
+            - subbasins_updated: int
             - subbasins_skipped: int
             - depths_modified: int — number of Depth: lines changed
             - changes: list of dict — per-subbasin/global change details
@@ -294,18 +288,19 @@ class HmsArf:
         if not current_depths:
             logger.warning("No precipitation depths found in met file — applying ARF to depth lines directly")
 
-        depth_pattern = r'^(\s*Depth:\s*)([\d.]+)\s*$'
+        # Use horizontal whitespace only so trailing newlines before `End:` are never consumed.
+        depth_pattern = r'^([ \t]*Depth:[ \t]*)([\d.]+)[ \t]*$'
         depth_matches = list(re.finditer(depth_pattern, content, re.MULTILINE))
 
         if depth_matches and arf_dict:
             subbasin_pattern = r'Subbasin:\s*(.+?)\n(.*?)End:'
             subbasin_matches = list(re.finditer(subbasin_pattern, content, re.DOTALL))
-            has_subbasin_depths = any(
-                re.search(depth_pattern, match.group(2), re.MULTILINE)
-                for match in subbasin_matches
+            has_any_subbasin_depths = any(
+                re.search(depth_pattern, m.group(2), re.MULTILINE)
+                for m in subbasin_matches
             )
 
-            if has_subbasin_depths:
+            if subbasin_matches and has_any_subbasin_depths:
                 for match in reversed(subbasin_matches):
                     subbasin_name = match.group(1).strip()
                     if subbasin_name not in arf_dict:
@@ -324,10 +319,9 @@ class HmsArf:
                     for dm in reversed(block_depths):
                         old_val = float(dm.group(2))
                         new_val = old_val * arf_val
-                        abs_start = block_start + dm.start()
-                        abs_end = block_start + dm.end()
-                        new_line = f"{dm.group(1)}{new_val:.4f}"
-                        content = content[:abs_start] + new_line + content[abs_end:]
+                        abs_start = block_start + dm.start(2)
+                        abs_end = block_start + dm.end(2)
+                        content = content[:abs_start] + f"{new_val:.4f}" + content[abs_end:]
 
                     changes.append({
                         'subbasin': subbasin_name,
@@ -335,9 +329,14 @@ class HmsArf:
                         'depths_modified': len(block_depths),
                     })
                     subbasins_updated += 1
-            else:
-                # Global fallback: the depths are shared by every subbasin.
-                met_names = [match.group(1).strip() for match in subbasin_matches]
+
+            elif not has_any_subbasin_depths:
+                # Global fallback: no Subbasin: block in this met file carries
+                # per-subbasin Depth: lines (for example Frequency Based Hypothetical
+                # met files whose Subbasin: blocks are empty), so scale the global
+                # Depth: lines by the mean ARF.  Table rows for subbasins that
+                # are not in this met file do not count toward the mean.
+                met_names = [m.group(1).strip() for m in subbasin_matches]
                 if met_names:
                     applied = {n: arf_dict[n] for n in met_names if n in arf_dict}
                     subbasins_skipped = len(met_names) - len(applied)
@@ -346,16 +345,10 @@ class HmsArf:
 
                 if applied:
                     mean_arf = sum(applied.values()) / len(applied)
-                    logger.warning(
-                        f"No subbasin block in {met_path.name} has Depth: lines; applying "
-                        f"the mean ARF {mean_arf:.4f} of {len(applied)} subbasins to the "
-                        f"{len(depth_matches)} shared Depth: lines"
-                    )
                     for dm in reversed(depth_matches):
                         old_val = float(dm.group(2))
                         new_val = old_val * mean_arf
-                        new_line = f"{dm.group(1)}{new_val:.4f}"
-                        content = content[:dm.start()] + new_line + content[dm.end():]
+                        content = content[:dm.start(2)] + f"{new_val:.4f}" + content[dm.end(2):]
 
                     changes.append({
                         'subbasin': 'all (global)',
@@ -400,9 +393,7 @@ class HmsArf:
         Compute Contributing Drainage Area (CDA) at each KCDA junction.
 
         Traverses the basin network upstream from each KCDA junction and sums
-        the subbasin areas to obtain the Contributing Drainage Area. Areas stay
-        in the units HEC-HMS stores: square miles for an English basin model and
-        square kilometers for a Metric one.
+        the subbasin areas to obtain the Contributing Drainage Area.
 
         Args:
             basin_path: Path to the .basin file
@@ -412,24 +403,34 @@ class HmsArf:
         Returns:
             DataFrame with columns:
             - junction: KCDA junction name
-            - cda: contributing drainage area, in ``area_units``
-            - area_units: ``'sq mi'`` or ``'sq km'``, from the basin's
-              ``Unit System``; ``'unknown'`` when the file does not state one
             - subbasin_count: number of upstream subbasins
             - upstream_subbasins: list of upstream subbasin names
+            - cda: contributing drainage area in the model's area units
+              (the value ``build_kcda_arf_table`` looks up on the DAR curve)
+            - area_unit: ``'sq mi'`` (English), ``'km2'`` (Metric) or ``None``
+              when the basin file states no recognised ``Unit System:``
+            - cda_sqmi: CDA in square miles (NaN when ``area_unit`` is None)
+            - cda_ac: CDA in acres (NaN when ``area_unit`` is None)
 
         Example:
             >>> cdas = HmsArf.compute_kcda_cdas(
             ...     "watershed.basin", ["J-Outlet", "J-Fork-A"]
             ... )
-            >>> print(cdas[['junction', 'cda', 'area_units', 'subbasin_count']])
+            >>> print(cdas[['junction', 'cda', 'area_unit', 'cda_ac']])
         """
         from .HmsBasin import HmsBasin
 
         basin_path = Path(basin_path)
         subbasins_df = HmsBasin.get_subbasins(basin_path, hms_object=hms_object)
-        area_units = HmsArf._basin_area_units(basin_path)
         area_lookup = dict(zip(subbasins_df['name'], subbasins_df['area']))
+
+        area_unit = HmsArf._basin_area_unit(basin_path)
+        acres_per_unit = HmsArf._ACRES_PER_AREA_UNIT.get(area_unit, float('nan'))
+        if area_unit is None:
+            logger.warning(
+                f"No recognised 'Unit System:' in {basin_path.name}; "
+                "cda_sqmi and cda_ac are NaN (cda is in model area units)"
+            )
 
         rows = []
         for junction in kcda_junctions:
@@ -444,10 +445,12 @@ class HmsArf:
             )
             rows.append({
                 'junction': junction,
-                'cda': cda,
-                'area_units': area_units,
                 'subbasin_count': len(upstream_subs),
                 'upstream_subbasins': upstream_subs,
+                'cda': cda,
+                'area_unit': area_unit,
+                'cda_sqmi': cda * acres_per_unit / 640.0,
+                'cda_ac': cda * acres_per_unit,
             })
 
         return pd.DataFrame(rows)
@@ -474,15 +477,16 @@ class HmsArf:
 
         Returns:
             float: ARF value in [min_curve_arf, 1.0].
-            Below the minimum curve area, the ARF is interpolated between 1.0 at
-            zero area (point rainfall) and the first curve value, so the result
-            is continuous at the first curve point.  Beyond the maximum curve
-            area, the last ARF value is returned.
+            A curve whose smallest area is above 0 is anchored at ``(0, 1.0)``
+            (no reduction for a point area) and interpolated linearly from
+            there to its first point, so the result is continuous in ``cda``
+            and CDA at or below 0 returns 1.0.  Extrapolation beyond the
+            maximum curve area returns the last (smallest) ARF value.
 
         Example:
             >>> dar = [(10, 1.0), (100, 0.97), (1000, 0.92), (10000, 0.85)]
             >>> HmsArf.lookup_arf_from_dar(500, dar)   # between 100 and 1000
-            0.9477777777777777
+            0.945  # approx
         """
         # Resolve duration-keyed dict
         if isinstance(dar_curve, dict):
@@ -509,15 +513,17 @@ class HmsArf:
         areas_sorted = [p[0] for p in sorted_pairs]
         arfs_sorted = [p[1] for p in sorted_pairs]
 
-        # Point rainfall (zero area) has no reduction. Anchoring the curve there
-        # avoids a jump when the first tabulated ARF is below 1.0.
-        if cda <= 0:
-            return 1.0
+        # Anchor the curve at (0, 1.0): a point area has no reduction.  Between
+        # zero and the first curve area the ARF is interpolated linearly, so the
+        # lookup is continuous at the first knot instead of stepping from 1.0 to
+        # the first curve ARF.  A curve that already starts at area 0 is used
+        # as given.
         if areas_sorted[0] > 0:
-            areas_sorted.insert(0, 0.0)
-            arfs_sorted.insert(0, 1.0)
+            areas_sorted = [0.0] + areas_sorted
+            arfs_sorted = [1.0] + arfs_sorted
 
-        # Linear interpolation (extrapolation beyond max uses last ARF value)
+        # Linear interpolation; areas at or below zero give the first ARF and
+        # areas beyond the curve maximum give the last (smallest) ARF.
         arf = float(np.interp(cda, areas_sorted, arfs_sorted))
 
         # Clamp to [minimum ARF in curve, 1.0]
@@ -542,19 +548,17 @@ class HmsArf:
         Args:
             basin_path: Path to the .basin file
             kcda_junctions: KCDA junction names (analysis points)
-            dar_curve: DAR curve (see ``lookup_arf_from_dar`` for accepted
-                formats). Its areas must be in the basin's area units: square
-                miles for an English basin model, square kilometers for Metric.
+            dar_curve: DAR curve (see ``lookup_arf_from_dar`` for accepted formats)
             duration_hours: Storm duration for DAR curve lookup (default: 24)
             hms_object: Optional HmsPrj instance
 
         Returns:
             DataFrame sorted ascending by CDA with columns:
-            - junction: KCDA junction name
-            - cda: contributing drainage area, in ``area_units``
-            - area_units: ``'sq mi'`` or ``'sq km'``
-            - subbasin_count: number of upstream subbasins
-            - upstream_subbasins: list of upstream subbasin names
+            - the ``compute_kcda_cdas`` columns (``junction``,
+              ``subbasin_count``, ``upstream_subbasins``, ``cda``,
+              ``area_unit``, ``cda_sqmi``, ``cda_ac``).  The DAR curve is
+              looked up at ``cda``, in the model's area units, so give the
+              curve's areas in those units.
             - arf: ARF from DAR curve at this CDA
             - a14_dar_multiplier: alias for arf (for use in reports)
 
@@ -566,7 +570,7 @@ class HmsArf:
             ...     dar_curve,
             ...     duration_hours=24,
             ... )
-            >>> print(table[['junction', 'cda', 'area_units', 'arf']])
+            >>> print(table[['junction', 'cda', 'area_unit', 'arf']])
         """
         basin_path = Path(basin_path)
 
@@ -588,21 +592,18 @@ class HmsArf:
     # Internal helpers
     # ---------------------------------------------------------------------- #
 
+    # Basin "Unit System:" → area unit of subbasin "Area:" values, and acres per unit
+    _AREA_UNIT_BY_SYSTEM = {'english': 'sq mi', 'metric': 'km2'}
+    _ACRES_PER_AREA_UNIT = {'sq mi': 640.0, 'km2': 247.105381}
+
     @staticmethod
-    def _basin_area_units(basin_path: Path) -> str:
-        """Area units from a basin file's ``Unit System`` line, or ``'unknown'``."""
-        match = re.search(
-            r'^\s*Unit System:\s*(.+?)\s*$',
-            HmsFileParser.read_file(basin_path),
-            re.MULTILINE,
-        )
-        unit_system = match.group(1) if match else None
-        units = HmsArf._AREA_UNITS.get((unit_system or '').lower(), 'unknown')
-        if units == 'unknown':
-            logger.warning(
-                f"Area units are unknown: Unit System is {unit_system!r} in {basin_path.name}"
-            )
-        return units
+    def _basin_area_unit(basin_path: Path) -> Optional[str]:
+        """Area unit of a .basin file from its ``Unit System:`` line, or None."""
+        content = HmsFileParser.read_file(basin_path)
+        match = re.search(r'^\s*Unit System:\s*(\S+)', content, re.MULTILINE | re.IGNORECASE)
+        if match is None:
+            return None
+        return HmsArf._AREA_UNIT_BY_SYSTEM.get(match.group(1).strip().lower())
 
     @staticmethod
     def _normalize_arf_table(
