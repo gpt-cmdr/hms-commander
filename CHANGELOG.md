@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### ⚠️ Breaking changes
+
+- **`HmsArf.compute_kcda_cdas` and `build_kcda_arf_table` return `cda` and `area_units`
+  instead of `cda_acres`.** The old column never held acres. It held the basin's own area
+  units: square miles for an English basin model, square kilometers for a Metric one. The
+  values are unchanged. Code that converted `cda_acres` from acres was wrong by a factor of
+  640 (English). DAR curve areas must be in the units `area_units` reports.
+
+### Fixed
+
+- `HmsArf.apply_arf(arf_table=...)` changed no depths in a "Frequency Based Hypothetical"
+  met file. The documented fallback ran only when the file had no `Subbasin:` blocks, but
+  those files have empty ones. The shared depths now take the mean ARF of the table
+  subbasins found in the met file, and a warning reports it. A call that changes no depths
+  also logs a warning.
+- `HmsArf.lookup_arf_from_dar` jumped from 1.0 to the first curve value at the first curve
+  area. Below that area it now interpolates from 1.0 at zero area. Curves that start at 1.0
+  give the same results as before.
+
 ## [0.6.1] - 2026-12-03
 
 ### Changed
