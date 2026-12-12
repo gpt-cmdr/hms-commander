@@ -5,6 +5,7 @@ Provides methods for writing gridded precipitation data to DSS format
 using HEC Monolith libraries, following the pattern discovered in HEC-Vortex.
 
 This module enables conversion of AORC NetCDF data to HMS-compatible DSS grids.
+See ``THIRD_PARTY_NOTICES.md`` for the upstream license notices.
 
 Classes:
     HmsDssGrid: Static class for DSS grid writing operations
