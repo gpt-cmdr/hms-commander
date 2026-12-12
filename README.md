@@ -314,6 +314,8 @@ HmsDss.extract_hms_results("results.dss", result_type="flow")
 
 This software is released under the MIT license. HMS Commander is a free and open-source project of [CLB Engineering Corporation](https://clbengineering.com/).
 
+See [Third-party notices](THIRD_PARTY_NOTICES.md) for upstream copyright and license information.
+
 ## Contact
 
 For questions, suggestions, or support, please contact:
