@@ -915,22 +915,27 @@ def test_input_guard_pam_xml_precision_and_gdal_georef_sources(tmp_path):
         "<PAMDataset><GeoTransformExtra>0, 1, 0, 0, 0, -1</GeoTransformExtra></PAMDataset>",
         "<PAMDataset><GeoTransform>   </GeoTransform></PAMDataset>",
         "<PAMDataset><GeoTransform>not-valid-xml",
-        "<PAMDataset xmlns='http://example.com'><GeoTransform>0, 1, 0, 0, 0, -1</GeoTransform></PAMDataset>",
     ):
         aux.write_text(benign, encoding="utf-8")
         assert HmsTauDEM.taudem_fast_input_incompatibility(tif) is None
 
-    # Case-insensitive lowercase <geotransform> triggers fallback.
-    aux.write_text(
+    # Case-insensitive lowercase, namespaced, and CPLAtof-tolerant PAM <GeoTransform> all trigger fallback.
+    for override_xml in (
         "<PAMDataset><geotransform>400000, 12, 0, 1700000, 0, -12</geotransform></PAMDataset>",
-        encoding="utf-8",
-    )
-    assert "dem.tif.aux.xml" in HmsTauDEM.taudem_fast_input_incompatibility(tif)
+        "<PAMDataset xmlns='urn:probe'><geotransform>400000, 12, 0, 1700000, 0, -12</geotransform></PAMDataset>",
+        "<PAMDataset><geotransform>400000junk, 12, 0, 1700000, 0, -12</geotransform></PAMDataset>",
+    ):
+        aux.write_text(override_xml, encoding="utf-8")
+        assert "dem.tif.aux.xml" in HmsTauDEM.taudem_fast_input_incompatibility(tif)
     # GDAL_GEOREF_SOURCES=INTERNAL suppresses PAM override.
     assert HmsTauDEM.taudem_fast_input_incompatibility(tif, env={"GDAL_GEOREF_SOURCES": "INTERNAL"}) is None
     aux.unlink()
 
-    # GDAL_GEOREF_SOURCES=WORLDFILE,INTERNAL makes a .tfw authoritative even with internal tags.
+    # Empty GDAL_GEOREF_SOURCES="" or leading-space " INTERNAL,WORLDFILE" disables INTERNAL in GDAL -> fallback.
+    assert HmsTauDEM.taudem_fast_input_incompatibility(tif, env={"GDAL_GEOREF_SOURCES": ""}) is not None
+    assert HmsTauDEM.taudem_fast_input_incompatibility(tif, env={"GDAL_GEOREF_SOURCES": " INTERNAL,WORLDFILE"}) is not None
+
+    # GDAL_GEOREF_SOURCES=WORLDFILE,INTERNAL makes a .tfw or full-extension .tiffw authoritative even with internal tags.
     (tmp_path / "dem.tfw").write_text("12\n0\n0\n-12\n400006\n1699994\n", encoding="utf-8")
     assert HmsTauDEM.taudem_fast_input_incompatibility(tif) is None
     problem = HmsTauDEM.taudem_fast_input_incompatibility(
@@ -939,6 +944,15 @@ def test_input_guard_pam_xml_precision_and_gdal_georef_sources(tmp_path):
     assert problem is not None and "dem.tfw" in problem
     # Excluding INTERNAL altogether always triggers fallback.
     assert HmsTauDEM.taudem_fast_input_incompatibility(tif, env={"GDAL_GEOREF_SOURCES": "WORLDFILE"}) is not None
+
+    # Full-extension worldfile (extension.tiff + extension.tiffw) is also recognized.
+    ext_tif = tmp_path / "extension.tiff"
+    ext_tif.write_bytes(_geotiff_bytes())
+    (tmp_path / "extension.tiffw").write_text("12\n0\n0\n-12\n400006\n1699994\n", encoding="utf-8")
+    ext_problem = HmsTauDEM.taudem_fast_input_incompatibility(
+        ext_tif, env={"GDAL_GEOREF_SOURCES": "WORLDFILE,INTERNAL"}
+    )
+    assert ext_problem is not None and "extension.tiffw" in ext_problem
 
 
 def test_input_guard_rejects_malformed_tiff_and_bigtiff_headers(tmp_path):
@@ -979,6 +993,35 @@ def test_input_guard_rejects_malformed_tiff_and_bigtiff_headers(tmp_path):
         + struct.pack("<I", 0)
     )
     assert HmsTauDEM.taudem_fast_input_incompatibility(zero_transform) is not None
+
+    # Classic TIFF and BigTIFF ending right after IFD entries (missing 4-byte / 8-byte next-IFD pointer) must fail.
+    scale_payload = struct.pack("<3d", 10.0, 10.0, 0.0)
+    tie_payload = struct.pack("<6d", 0.0, 0.0, 0.0, 500000.0, 1800000.0, 0.0)
+    # Place payloads before the IFD so the file ends right after the IFD entries without a next-IFD pointer.
+    classic_no_next = bytearray(b"II" + struct.pack("<HI", 42, 8 + len(scale_payload) + len(tie_payload)))
+    classic_no_next += scale_payload + tie_payload
+    classic_no_next += struct.pack("<H", 3)
+    classic_no_next += struct.pack("<HHIH2x", 259, 3, 1, 1)
+    classic_no_next += struct.pack("<HHII", 33550, 12, 3, 8)
+    classic_no_next += struct.pack("<HHII", 33922, 12, 6, 8 + len(scale_payload))
+    no_next_path = tmp_path / "classic_no_next_ifd.tif"
+    no_next_path.write_bytes(bytes(classic_no_next))
+    assert "truncated" in HmsTauDEM.taudem_fast_input_incompatibility(no_next_path).lower()
+    # Restoring the 4-byte zero next-IFD pointer makes it valid.
+    no_next_path.write_bytes(bytes(classic_no_next) + struct.pack("<I", 0))
+    assert HmsTauDEM.taudem_fast_input_incompatibility(no_next_path) is None
+
+    big_no_next = bytearray(b"II" + struct.pack("<HHHQ", 43, 8, 0, 16 + len(scale_payload) + len(tie_payload)))
+    big_no_next += scale_payload + tie_payload
+    big_no_next += struct.pack("<Q", 3)
+    big_no_next += struct.pack("<HHQH6x", 259, 3, 1, 1)
+    big_no_next += struct.pack("<HHQQ", 33550, 12, 3, 16)
+    big_no_next += struct.pack("<HHQQ", 33922, 12, 6, 16 + len(scale_payload))
+    big_no_next_path = tmp_path / "big_no_next_ifd.tif"
+    big_no_next_path.write_bytes(bytes(big_no_next))
+    assert "truncated" in HmsTauDEM.taudem_fast_input_incompatibility(big_no_next_path).lower()
+    big_no_next_path.write_bytes(bytes(big_no_next) + struct.pack("<Q", 0))
+    assert HmsTauDEM.taudem_fast_input_incompatibility(big_no_next_path) is None
 
 
 def test_dinfdistdown_validates_methods_and_options(tmp_path):

@@ -410,11 +410,14 @@ class HmsTauDEM:
 
     @staticmethod
     def _worldfile_sidecars(path: Path) -> List[str]:
-        candidates = (".tfw", ".tifw", ".wld", ".TFW", ".TIFW", ".WLD")
+        candidates = [
+            path.with_name(path.name + "w"),
+            path.with_name(path.name + "W"),
+            *(path.with_suffix(suffix) for suffix in (".tfw", ".tifw", ".tiffw", ".wld", ".TFW", ".TIFW", ".TIFFW", ".WLD")),
+        ]
         found: List[str] = []
         seen = set()
-        for suffix in candidates:
-            sidecar = path.with_suffix(suffix)
+        for sidecar in candidates:
             key = sidecar.name.lower() if os.name == "nt" else sidecar.name
             if key not in seen and sidecar.is_file():
                 seen.add(key)
@@ -469,7 +472,7 @@ class HmsTauDEM:
             if magic == 42:
                 header_size = 8
                 offset = struct.unpack(order + "I", header[4:8])[0]
-                count_fmt, entry_size, count_fmt_size = "H", 12, 2
+                count_fmt, entry_size, count_fmt_size, next_ifd_size = "H", 12, 2, 4
             elif magic == 43:
                 if len(header) < 16:
                     return "truncated BigTIFF header"
@@ -478,7 +481,7 @@ class HmsTauDEM:
                     return "invalid BigTIFF header"
                 header_size = 16
                 offset = struct.unpack(order + "Q", header[8:16])[0]
-                count_fmt, entry_size, count_fmt_size = "Q", 20, 8
+                count_fmt, entry_size, count_fmt_size, next_ifd_size = "Q", 20, 8, 8
             else:
                 return "not a GeoTIFF"
 
@@ -491,10 +494,13 @@ class HmsTauDEM:
             count = struct.unpack(order + count_fmt, raw_count)[0]
             if count > HmsTauDEM._TIFF_MAX_IFD_ENTRIES:
                 return f"TIFF IFD has {count} entries (exceeds {HmsTauDEM._TIFF_MAX_IFD_ENTRIES}-entry guard)"
-            if offset + count_fmt_size + count * entry_size > file_size:
+            if offset + count_fmt_size + count * entry_size + next_ifd_size > file_size:
                 return "truncated TIFF IFD"
             entries = handle.read(count * entry_size)
             if len(entries) != count * entry_size:
+                return "truncated TIFF IFD"
+            next_ifd = handle.read(next_ifd_size)
+            if len(next_ifd) != next_ifd_size:
                 return "truncated TIFF IFD"
 
             seen_relevant: Dict[int, Tuple[int, int, bytes]] = {}
@@ -565,23 +571,18 @@ class HmsTauDEM:
             root = ET.fromstring(raw)
         except ET.ParseError:
             return None  # GDAL ignores malformed PAM XML
-        if root.tag.startswith("{") or root.tag.lower() != "pamdataset":
+        # GDAL's CPLXML ignores XML namespaces and compares element names case-insensitively.
+        if root.tag.rsplit("}", 1)[-1].lower() != "pamdataset":
             return None
         for child in root:
-            if child.tag.startswith("{") or child.tag.lower() != "geotransform":
+            if child.tag.rsplit("}", 1)[-1].lower() != "geotransform":
                 continue
             text = (child.text or "").strip()
             if not text:
                 continue
-            parts = [item.strip() for item in text.split(",")]
-            if len(parts) != 6:
-                continue
-            try:
-                values = [float(item) for item in parts]
-            except ValueError:
-                continue
-            if all(math.isfinite(v) for v in values):
-                return f"{aux_path.name} overrides the GeoTIFF's geotransform"
+            # Treat any non-empty <GeoTransform> conservatively: GDAL's CPLAtof accepts trailing
+            # garbage (e.g. "400000junk") and still overrides the embedded geotransform.
+            return f"{aux_path.name} overrides the GeoTIFF's geotransform"
         return None
 
     @staticmethod
@@ -628,22 +629,26 @@ class HmsTauDEM:
         merged_env = HmsTauDEM._runtime_env(env=env)
         has_sources, raw_sources = HmsTauDEM._lookup_env(merged_env, "GDAL_GEOREF_SOURCES")
         check_pam = True
-        if has_sources and raw_sources and raw_sources.strip():
-            tokens = [tok.strip().upper() for tok in raw_sources.split(",") if tok.strip()]
+        if has_sources:
+            sources_text = raw_sources or ""
+            if not sources_text:
+                return "GDAL_GEOREF_SOURCES='' disables INTERNAL GeoTIFF georeferencing"
+            # GDAL splits on commas without trimming spaces around tokens (e.g. " INTERNAL" does not match INTERNAL).
+            tokens = [tok.upper() for tok in sources_text.split(",")]
             if "INTERNAL" not in tokens:
-                return f"GDAL_GEOREF_SOURCES={raw_sources} excludes INTERNAL GeoTIFF georeferencing"
+                return f"GDAL_GEOREF_SOURCES={sources_text!r} excludes INTERNAL GeoTIFF georeferencing"
             internal_idx = tokens.index("INTERNAL")
             preceding = tokens[:internal_idx]
             if "WORLDFILE" in preceding:
                 sidecars = HmsTauDEM._worldfile_sidecars(path)
                 if sidecars:
-                    return f"GDAL_GEOREF_SOURCES={raw_sources} prefers {sidecars[0]} over INTERNAL GeoTIFF tags"
+                    return f"GDAL_GEOREF_SOURCES={sources_text!r} prefers {sidecars[0]} over INTERNAL GeoTIFF tags"
             if "TABFILE" in preceding:
                 if any(path.with_suffix(ext).is_file() for ext in (".tab", ".TAB")):
-                    return f"GDAL_GEOREF_SOURCES={raw_sources} prefers TAB sidecar over INTERNAL GeoTIFF tags"
+                    return f"GDAL_GEOREF_SOURCES={sources_text!r} prefers TAB sidecar over INTERNAL GeoTIFF tags"
             unknown_before = [tok for tok in preceding if tok not in {"PAM", "WORLDFILE", "TABFILE", "NONE"}]
             if unknown_before:
-                return f"GDAL_GEOREF_SOURCES={raw_sources} has non-internal source before INTERNAL"
+                return f"GDAL_GEOREF_SOURCES={sources_text!r} has unrecognized source before INTERNAL"
             check_pam = "PAM" in preceding
 
         if check_pam:
