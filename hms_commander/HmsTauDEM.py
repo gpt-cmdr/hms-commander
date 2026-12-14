@@ -117,6 +117,12 @@ class HmsTauDEM:
         "dinfflowdir": ("-fel",),
         "areadinf": ("-ang", "-wg"),
     }
+    _ALL_RASTER_INPUT_OPTIONS: Mapping[str, Tuple[str, ...]] = {
+        **TAUDEM_FAST_INPUT_OPTIONS,
+        "dinfdistdown": ("-ang", "-fel", "-src", "-wg"),
+        "gridnet": ("-p",),
+        "moveoutletstostrm": ("-p", "-src"),
+    }
     # TIFF compression codes taudem-fast reads: none, LZW, Deflate (Adobe and old codes).
     TAUDEM_FAST_COMPRESSIONS: Mapping[int, str] = {1: "none", 5: "LZW", 8: "Deflate", 32946: "Deflate"}
     DINFDISTDOWN_STAT_METHODS: Tuple[str, ...] = ("ave", "min", "max")
@@ -586,6 +592,77 @@ class HmsTauDEM:
         return None
 
     @staticmethod
+    def _gdal_georef_sources_state(
+        path: Path,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> Tuple[Optional[str], bool, bool]:
+        """Evaluate ``GDAL_GEOREF_SOURCES`` for ``path``.
+
+        Returns ``(conflict_reason, check_pam, env_was_set)``. ``conflict_reason``
+        is non-None when ``GDAL_GEOREF_SOURCES`` excludes or overrides ``INTERNAL``
+        GeoTIFF tags (which neither taudem-fast nor older bundled C++ TauDEM/GDAL
+        builds can honor reliably).
+        """
+        merged_env = HmsTauDEM._runtime_env(env=env)
+        has_sources, raw_sources = HmsTauDEM._lookup_env(merged_env, "GDAL_GEOREF_SOURCES")
+        if not has_sources:
+            return None, True, False
+        sources_text = raw_sources or ""
+        if not sources_text:
+            return "GDAL_GEOREF_SOURCES='' disables INTERNAL GeoTIFF georeferencing", False, True
+        # GDAL splits on commas without trimming spaces around tokens (e.g. " INTERNAL" does not match INTERNAL).
+        tokens = [tok.upper() for tok in sources_text.split(",")]
+        if "INTERNAL" not in tokens:
+            return f"GDAL_GEOREF_SOURCES={sources_text!r} excludes INTERNAL GeoTIFF georeferencing", False, True
+        internal_idx = tokens.index("INTERNAL")
+        preceding = tokens[:internal_idx]
+        if "WORLDFILE" in preceding:
+            sidecars = HmsTauDEM._worldfile_sidecars(path)
+            if sidecars:
+                return f"GDAL_GEOREF_SOURCES={sources_text!r} prefers {sidecars[0]} over INTERNAL GeoTIFF tags", False, True
+        if "TABFILE" in preceding:
+            if any(path.with_suffix(ext).is_file() for ext in (".tab", ".TAB")):
+                return f"GDAL_GEOREF_SOURCES={sources_text!r} prefers TAB sidecar over INTERNAL GeoTIFF tags", False, True
+        unknown_before = [tok for tok in preceding if tok not in {"PAM", "WORLDFILE", "TABFILE", "NONE"}]
+        if unknown_before:
+            return f"GDAL_GEOREF_SOURCES={sources_text!r} has unrecognized source before INTERNAL", False, True
+        return None, ("PAM" in preceding), True
+
+    @staticmethod
+    def _step_georef_sources_conflict(
+        tool: str,
+        args: Sequence[Union[str, Path, int, float]],
+        working_dir: Optional[Union[str, Path]],
+        selected_engine: str,
+        env: Optional[Mapping[str, str]],
+    ) -> Optional[str]:
+        """Return an error if ``GDAL_GEOREF_SOURCES`` cannot be honored by ``selected_engine``."""
+        flags = HmsTauDEM._ALL_RASTER_INPUT_OPTIONS.get(str(tool).lower(), ())
+        items = list(args)
+        for index, arg in enumerate(items[:-1]):
+            if not isinstance(arg, str) or arg not in flags:
+                continue
+            path = Path(items[index + 1])
+            if not path.is_absolute() and working_dir is not None:
+                path = Path(working_dir) / path
+            if not path.is_file():
+                continue
+            conflict, check_pam, env_was_set = HmsTauDEM._gdal_georef_sources_state(path, env=env)
+            if conflict:
+                return (
+                    f"{arg} {path.name}: {conflict}; TauDEM binaries cannot reliably honor "
+                    "GDAL_GEOREF_SOURCES overrides without silently writing the embedded GeoTIFF grid"
+                )
+            if env_was_set and not check_pam and selected_engine == HmsTauDEM.ENGINE_TAUDEM:
+                aux = path.with_name(path.name + ".aux.xml")
+                if aux.is_file() and HmsTauDEM._pam_aux_geotransform_problem(aux):
+                    return (
+                        f"{arg} {path.name}: GDAL_GEOREF_SOURCES disables PAM for {aux.name}, "
+                        "which older C++ TauDEM GDAL builds ignore"
+                    )
+        return None
+
+    @staticmethod
     @log_call
     def taudem_fast_input_incompatibility(
         raster_path: Union[str, Path],
@@ -595,12 +672,12 @@ class HmsTauDEM:
         """Return why taudem-fast may misread a raster input, or ``None`` if it reads it like GDAL.
 
         taudem-fast reads GeoTIFFs only and takes the georeferencing from the
-        GeoTIFF tags. GDAL, and so C++ TauDEM, also reads a ``.tfw``/``.wld``
-        world file when the tags are missing and a ``GeoTransform`` in a
-        ``.aux.xml`` sidecar over the tags, and honors ``GDAL_GEOREF_SOURCES``.
-        Older taudem-fast versions exit 0 on such inputs and write outputs on
-        the wrong grid (gpt-cmdr/TauDEM-fast#14). The check reads only the TIFF
-        header, first directory, transform tags, and any ``.aux.xml`` sidecar:
+        GeoTIFF tags. GDAL, and so C++ TauDEM, also reads a ``.tfw``/``.tiffw``/
+        ``.wld`` world file when the tags are missing and a ``GeoTransform`` in
+        a ``.aux.xml`` sidecar over the tags. Older taudem-fast versions exit 0
+        on such inputs and write outputs on the wrong grid
+        (gpt-cmdr/TauDEM-fast#14). The check reads only the TIFF header, first
+        directory, transform tags, and any ``.aux.xml`` sidecar:
 
         - the file must be a valid TIFF or BigTIFF;
         - its compression must be none, LZW or Deflate;
@@ -626,30 +703,9 @@ class HmsTauDEM:
         if tiff_problem:
             return tiff_problem
 
-        merged_env = HmsTauDEM._runtime_env(env=env)
-        has_sources, raw_sources = HmsTauDEM._lookup_env(merged_env, "GDAL_GEOREF_SOURCES")
-        check_pam = True
-        if has_sources:
-            sources_text = raw_sources or ""
-            if not sources_text:
-                return "GDAL_GEOREF_SOURCES='' disables INTERNAL GeoTIFF georeferencing"
-            # GDAL splits on commas without trimming spaces around tokens (e.g. " INTERNAL" does not match INTERNAL).
-            tokens = [tok.upper() for tok in sources_text.split(",")]
-            if "INTERNAL" not in tokens:
-                return f"GDAL_GEOREF_SOURCES={sources_text!r} excludes INTERNAL GeoTIFF georeferencing"
-            internal_idx = tokens.index("INTERNAL")
-            preceding = tokens[:internal_idx]
-            if "WORLDFILE" in preceding:
-                sidecars = HmsTauDEM._worldfile_sidecars(path)
-                if sidecars:
-                    return f"GDAL_GEOREF_SOURCES={sources_text!r} prefers {sidecars[0]} over INTERNAL GeoTIFF tags"
-            if "TABFILE" in preceding:
-                if any(path.with_suffix(ext).is_file() for ext in (".tab", ".TAB")):
-                    return f"GDAL_GEOREF_SOURCES={sources_text!r} prefers TAB sidecar over INTERNAL GeoTIFF tags"
-            unknown_before = [tok for tok in preceding if tok not in {"PAM", "WORLDFILE", "TABFILE", "NONE"}]
-            if unknown_before:
-                return f"GDAL_GEOREF_SOURCES={sources_text!r} has unrecognized source before INTERNAL"
-            check_pam = "PAM" in preceding
+        conflict, check_pam, _env_was_set = HmsTauDEM._gdal_georef_sources_state(path, env=env)
+        if conflict:
+            return conflict
 
         if check_pam:
             aux = path.with_name(path.name + ".aux.xml")
@@ -1143,6 +1199,13 @@ class HmsTauDEM:
         if selection["error"]:
             logger.error("TauDEM %s: %s", step_name, selection["error"])
             return early_failure(selection["error"])
+
+        georef_conflict = HmsTauDEM._step_georef_sources_conflict(
+            step_name, args, run_root, selected_engine, env
+        )
+        if georef_conflict:
+            logger.error("TauDEM %s: %s", step_name, georef_conflict)
+            return early_failure(georef_conflict)
 
         command: List[str] = []
         if selected_engine == HmsTauDEM.ENGINE_TAUDEM_FAST:

@@ -57,9 +57,12 @@ checked with `HmsTauDEM.taudem_fast_input_incompatibility`. It validates the
 TIFF/BigTIFF header, first directory, compression (none, LZW or Deflate),
 embedded GeoTIFF transform tags (`ModelTransformationTag` or
 `ModelPixelScaleTag` + `ModelTiepointTag`), `GDAL_GEOREF_SOURCES` precedence,
-and any `.aux.xml` PAM `GeoTransform` override (case-insensitively). Otherwise
-the step runs on C++ TauDEM, whose GDAL reader honors `.tfw` world files,
-`.aux.xml` overrides, and `GDAL_GEOREF_SOURCES`.
+and any `.aux.xml` PAM `GeoTransform` override (case-insensitively). Missing
+internal tags (`.tfw`/`.tiffw`/`.wld` world files) and `.aux.xml` PAM overrides
+fall back to C++ TauDEM, whose GDAL reader honors them. `GDAL_GEOREF_SOURCES`
+overrides that exclude or precede `INTERNAL` fail clearly before launch rather
+than silently writing the embedded grid, because neither `taudem-fast` nor
+older bundled C++ TauDEM/GDAL builds honor `GDAL_GEOREF_SOURCES`.
 taudem-fast 0.1.2 and earlier exit 0 on a GeoTIFF georeferenced by a `.tfw`
 and write outputs on the wrong grid
 ([TauDEM-fast#14](https://github.com/gpt-cmdr/TauDEM-fast/issues/14)). The

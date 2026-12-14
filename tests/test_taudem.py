@@ -954,6 +954,24 @@ def test_input_guard_pam_xml_precision_and_gdal_georef_sources(tmp_path):
     )
     assert ext_problem is not None and "extension.tiffw" in ext_problem
 
+    # Step execution fails clearly before launch when GDAL_GEOREF_SOURCES overrides/excludes INTERNAL.
+    tools_dir = _create_fake_taudem_tools(tmp_path)
+    fast = _create_fake_taudem_fast(tmp_path)
+    run_root = tmp_path / "run_georef_fail"
+    run_root.mkdir()
+    for bad_env in (
+        {"GDAL_GEOREF_SOURCES": ""},
+        {"GDAL_GEOREF_SOURCES": " INTERNAL,WORLDFILE"},
+        {"GDAL_GEOREF_SOURCES": "WORLDFILE,INTERNAL"},
+    ):
+        res = HmsTauDEM.dinfflowdir(
+            ext_tif, run_root / "ang.tif", run_root / "slp.tif",
+            run_root=run_root, search_paths=[tools_dir], taudem_fast_path=fast, env=bad_env,
+        )
+        assert res["status"] == "failed" and res["exit_code"] is None
+        assert "GDAL_GEOREF_SOURCES" in (res["error"] or "")
+        assert not (run_root / "ang.tif").exists() and not (run_root / "slp.tif").exists()
+
 
 def test_input_guard_rejects_malformed_tiff_and_bigtiff_headers(tmp_path):
     # BigTIFF with IFD offset outside signed int64 seek range must return a reason, never raise ValueError.
