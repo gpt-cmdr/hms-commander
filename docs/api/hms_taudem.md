@@ -41,8 +41,9 @@ starts no MPI launcher. A `streamnet` call without outlets receives
 `dinfflowdir` runs on taudem-fast in `auto` mode; `dinfdistdown` is C++ only.
 Height Above Nearest Drainage (HAND) is `dinfdistdown(..., stat_method="min",
 dist_method="v")`; the defaults are TauDEM's own (`ave`, `h`). Invalid method
-tokens, blank `weight_path`, or non-boolean `edge_contamination` raise before
-launch.
+tokens, blank `weight_path`, `weight_path` combined with `dist_method="v"`
+(TauDEM ignores `-wg` for vertical distance), or non-boolean
+`edge_contamination` raise before launch.
 
 taudem-fast uses every core unless told otherwise. Pass `threads=N` to a step
 or to `run_standard_delineation` to set `RAYON_NUM_THREADS=N` for each

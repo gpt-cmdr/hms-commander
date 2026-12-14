@@ -18,6 +18,8 @@ def _no_installed_taudem_fast(monkeypatch):
     """Keep a taudem-fast installed on this machine out of the fake-tool tests."""
     monkeypatch.delenv(HmsTauDEM.TAUDEM_FAST_ENV_VAR, raising=False)
     monkeypatch.delenv(HmsTauDEM.TAUDEM_ENGINE_ENV_VAR, raising=False)
+    monkeypatch.delenv("GDAL_GEOREF_SOURCES", raising=False)
+    monkeypatch.delenv("GDAL_PAM_ENABLED", raising=False)
     monkeypatch.setattr(HmsTauDEM, "_installed_taudem_fast", staticmethod(lambda: None))
     monkeypatch.setattr(HmsTauDEM, "_which_taudem_fast", staticmethod(lambda: None))
 
@@ -672,7 +674,7 @@ def test_dinfdistdown_builds_hand_command_and_stays_on_cpp(tmp_path):
 
     step = HmsTauDEM.dinfdistdown(
         paths["ang"], paths["fel"], paths["src"], paths["dd"],
-        stat_method="min", dist_method="v", weight_path=paths["wg"], edge_contamination=False,
+        stat_method="min", dist_method="v", edge_contamination=False,
         run_root=run_root, search_paths=[tools_dir], taudem_fast_path=fast, mpi_processes=2,
     )
 
@@ -683,9 +685,18 @@ def test_dinfdistdown_builds_hand_command_and_stays_on_cpp(tmp_path):
     assert Path(step["command"][3]).stem.lower() == "dinfdistdown"
     assert step["command"][4:] == [
         "-ang", str(paths["ang"]), "-fel", str(paths["fel"]), "-src", str(paths["src"]),
-        "-dd", str(paths["dd"]), "-m", "min", "v", "-wg", str(paths["wg"]), "-nc",
+        "-dd", str(paths["dd"]), "-m", "min", "v", "-nc",
     ]
     assert step["outputs"] == {"dd": str(paths["dd"])}
+
+    # Weighted horizontal distance passes -wg.
+    weighted = HmsTauDEM.dinfdistdown(
+        paths["ang"], paths["fel"], paths["src"], run_root / "dd_w.tif",
+        stat_method="ave", dist_method="h", weight_path=paths["wg"],
+        run_root=run_root, search_paths=[tools_dir], taudem_fast_path=fast,
+    )
+    assert weighted["status"] == "completed", weighted["error"]
+    assert "-wg" in weighted["command"] and str(paths["wg"]) in weighted["command"]
 
 
 def test_dinfdistdown_defaults_and_taudem_fast_refusal(tmp_path):
@@ -915,6 +926,7 @@ def test_input_guard_pam_xml_precision_and_gdal_georef_sources(tmp_path):
         "<PAMDataset><GeoTransformExtra>0, 1, 0, 0, 0, -1</GeoTransformExtra></PAMDataset>",
         "<PAMDataset><GeoTransform>   </GeoTransform></PAMDataset>",
         "<PAMDataset><GeoTransform>not-valid-xml",
+        '<?xml version="1.0" encoding="no-such-codec"?><PAMDataset><GeoTransform>0,1,0,0,0,-1</GeoTransform></PAMDataset>',
     ):
         aux.write_text(benign, encoding="utf-8")
         assert HmsTauDEM.taudem_fast_input_incompatibility(tif) is None
@@ -927,8 +939,9 @@ def test_input_guard_pam_xml_precision_and_gdal_georef_sources(tmp_path):
     ):
         aux.write_text(override_xml, encoding="utf-8")
         assert "dem.tif.aux.xml" in HmsTauDEM.taudem_fast_input_incompatibility(tif)
-    # GDAL_GEOREF_SOURCES=INTERNAL suppresses PAM override.
+    # GDAL_GEOREF_SOURCES=INTERNAL or GDAL_PAM_ENABLED=NO suppresses PAM override for internal-tag GeoTIFFs.
     assert HmsTauDEM.taudem_fast_input_incompatibility(tif, env={"GDAL_GEOREF_SOURCES": "INTERNAL"}) is None
+    assert HmsTauDEM.taudem_fast_input_incompatibility(tif, env={"GDAL_PAM_ENABLED": "NO"}) is None
     aux.unlink()
 
     # Empty GDAL_GEOREF_SOURCES="" or leading-space " INTERNAL,WORLDFILE" disables INTERNAL in GDAL -> fallback.
@@ -971,6 +984,21 @@ def test_input_guard_pam_xml_precision_and_gdal_georef_sources(tmp_path):
         assert res["status"] == "failed" and res["exit_code"] is None
         assert "GDAL_GEOREF_SOURCES" in (res["error"] or "")
         assert not (run_root / "ang.tif").exists() and not (run_root / "slp.tif").exists()
+
+    # GDAL_GEOREF_SOURCES=INTERNAL,PAM on a TIFF without internal tags allows C++ fallback to read PAM.
+    no_tags = tmp_path / "pam_only.tif"
+    no_tags.write_bytes(_geotiff_bytes(georeferenced=False))
+    (tmp_path / "pam_only.tif.aux.xml").write_text(
+        "<PAMDataset><GeoTransform>400000, 12, 0, 1700000, 0, -12</GeoTransform></PAMDataset>",
+        encoding="utf-8",
+    )
+    pam_fallback = HmsTauDEM.dinfflowdir(
+        no_tags, run_root / "ang_pam.tif", run_root / "slp_pam.tif",
+        run_root=run_root, search_paths=[tools_dir], taudem_fast_path=fast,
+        env={"GDAL_GEOREF_SOURCES": "INTERNAL,PAM"},
+    )
+    assert pam_fallback["status"] == "completed", pam_fallback["error"]
+    assert pam_fallback["engine"] == "taudem"
 
 
 def test_input_guard_rejects_malformed_tiff_and_bigtiff_headers(tmp_path):
@@ -1050,6 +1078,8 @@ def test_dinfdistdown_validates_methods_and_options(tmp_path):
         HmsTauDEM.dinfdistdown(**base, dist_method="vertical")
     with pytest.raises(ValueError, match="weight_path"):
         HmsTauDEM.dinfdistdown(**base, weight_path="   ")
+    with pytest.raises(ValueError, match="dist_method='v'"):
+        HmsTauDEM.dinfdistdown(**base, dist_method="v", weight_path="w.tif")
     with pytest.raises(TypeError, match="edge_contamination"):
         HmsTauDEM.dinfdistdown(**base, edge_contamination="False")  # type: ignore[arg-type]
 
@@ -1105,7 +1135,14 @@ def test_rayon_env_precedence_and_upfront_threads_validation(tmp_path, monkeypat
     assert res_empty["threads"] is None and "''" in res_empty["threads_source"]
     assert "RAYON_NUM_THREADS=\n" in Path(res_empty["stdout_log"]).read_text(encoding="utf-8")
 
-    # On Windows, lowercase rayon_num_threads in env overrides inherited RAYON_NUM_THREADS and beats threads=3.
+    # Invalid threads in run_standard_delineation fails upfront before creating workspace or running steps.
+    dem_path, outlet_path = _prepared_inputs(tmp_path)
+    with pytest.raises(ValueError, match="threads="):
+        HmsTauDEM.run_standard_delineation(
+            workspace_root=tmp_path / "bad_threads_study", dem_path=dem_path, outlet_path=outlet_path,
+            threshold_value=5000, threads=0,
+        )
+    assert not (tmp_path / "bad_threads_study").exists()
     if os.name == "nt":
         res_case = HmsTauDEM.dinfflowdir(
             fel, run_root / "a2.tif", run_root / "s2.tif", run_root=run_root,

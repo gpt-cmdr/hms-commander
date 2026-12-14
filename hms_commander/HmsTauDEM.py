@@ -575,8 +575,8 @@ class HmsTauDEM:
             return f"cannot read {aux_path.name} ({exc})"
         try:
             root = ET.fromstring(raw)
-        except ET.ParseError:
-            return None  # GDAL ignores malformed PAM XML
+        except (ET.ParseError, LookupError):
+            return None  # GDAL ignores malformed or unrecognized-encoding PAM XML
         # GDAL's CPLXML ignores XML namespaces and compares element names case-insensitively.
         if root.tag.rsplit("}", 1)[-1].lower() != "pamdataset":
             return None
@@ -592,41 +592,53 @@ class HmsTauDEM:
         return None
 
     @staticmethod
+    def _pam_enabled(merged_env: Mapping[str, str]) -> bool:
+        """Return False when ``GDAL_PAM_ENABLED`` explicitly disables PAM sidecars."""
+        has_pam, raw_pam = HmsTauDEM._lookup_env(merged_env, "GDAL_PAM_ENABLED")
+        if has_pam and raw_pam is not None:
+            if raw_pam.strip().upper() in {"NO", "FALSE", "0", "OFF"}:
+                return False
+        return True
+
+    @staticmethod
     def _gdal_georef_sources_state(
         path: Path,
         env: Optional[Mapping[str, str]] = None,
-    ) -> Tuple[Optional[str], bool, bool]:
-        """Evaluate ``GDAL_GEOREF_SOURCES`` for ``path``.
+    ) -> Tuple[Optional[str], bool, bool, bool, bool]:
+        """Evaluate ``GDAL_GEOREF_SOURCES`` and ``GDAL_PAM_ENABLED`` for ``path``.
 
-        Returns ``(conflict_reason, check_pam, env_was_set)``. ``conflict_reason``
-        is non-None when ``GDAL_GEOREF_SOURCES`` excludes or overrides ``INTERNAL``
-        GeoTIFF tags (which neither taudem-fast nor older bundled C++ TauDEM/GDAL
-        builds can honor reliably).
+        Returns ``(conflict_reason, pam_before_internal, pam_in_sources, env_was_set, pam_enabled)``.
+        ``conflict_reason`` is non-None when ``GDAL_GEOREF_SOURCES`` excludes or
+        overrides ``INTERNAL`` GeoTIFF tags (which neither taudem-fast nor older
+        bundled C++ TauDEM/GDAL builds can honor reliably).
         """
         merged_env = HmsTauDEM._runtime_env(env=env)
+        pam_enabled = HmsTauDEM._pam_enabled(merged_env)
         has_sources, raw_sources = HmsTauDEM._lookup_env(merged_env, "GDAL_GEOREF_SOURCES")
         if not has_sources:
-            return None, True, False
+            return None, pam_enabled, pam_enabled, False, pam_enabled
         sources_text = raw_sources or ""
         if not sources_text:
-            return "GDAL_GEOREF_SOURCES='' disables INTERNAL GeoTIFF georeferencing", False, True
+            return "GDAL_GEOREF_SOURCES='' disables INTERNAL GeoTIFF georeferencing", False, False, True, pam_enabled
         # GDAL splits on commas without trimming spaces around tokens (e.g. " INTERNAL" does not match INTERNAL).
         tokens = [tok.upper() for tok in sources_text.split(",")]
         if "INTERNAL" not in tokens:
-            return f"GDAL_GEOREF_SOURCES={sources_text!r} excludes INTERNAL GeoTIFF georeferencing", False, True
+            return f"GDAL_GEOREF_SOURCES={sources_text!r} excludes INTERNAL GeoTIFF georeferencing", False, ("PAM" in tokens and pam_enabled), True, pam_enabled
         internal_idx = tokens.index("INTERNAL")
         preceding = tokens[:internal_idx]
         if "WORLDFILE" in preceding:
             sidecars = HmsTauDEM._worldfile_sidecars(path)
             if sidecars:
-                return f"GDAL_GEOREF_SOURCES={sources_text!r} prefers {sidecars[0]} over INTERNAL GeoTIFF tags", False, True
+                return f"GDAL_GEOREF_SOURCES={sources_text!r} prefers {sidecars[0]} over INTERNAL GeoTIFF tags", False, ("PAM" in tokens and pam_enabled), True, pam_enabled
         if "TABFILE" in preceding:
             if any(path.with_suffix(ext).is_file() for ext in (".tab", ".TAB")):
-                return f"GDAL_GEOREF_SOURCES={sources_text!r} prefers TAB sidecar over INTERNAL GeoTIFF tags", False, True
+                return f"GDAL_GEOREF_SOURCES={sources_text!r} prefers TAB sidecar over INTERNAL GeoTIFF tags", False, ("PAM" in tokens and pam_enabled), True, pam_enabled
         unknown_before = [tok for tok in preceding if tok not in {"PAM", "WORLDFILE", "TABFILE", "NONE"}]
         if unknown_before:
-            return f"GDAL_GEOREF_SOURCES={sources_text!r} has unrecognized source before INTERNAL", False, True
-        return None, ("PAM" in preceding), True
+            return f"GDAL_GEOREF_SOURCES={sources_text!r} has unrecognized source before INTERNAL", False, ("PAM" in tokens and pam_enabled), True, pam_enabled
+        pam_before = ("PAM" in preceding) and pam_enabled
+        pam_in_sources = ("PAM" in tokens) and pam_enabled
+        return None, pam_before, pam_in_sources, True, pam_enabled
 
     @staticmethod
     def _step_georef_sources_conflict(
@@ -647,19 +659,32 @@ class HmsTauDEM:
                 path = Path(working_dir) / path
             if not path.is_file():
                 continue
-            conflict, check_pam, env_was_set = HmsTauDEM._gdal_georef_sources_state(path, env=env)
+            conflict, pam_before, pam_in_sources, env_was_set, pam_enabled = HmsTauDEM._gdal_georef_sources_state(
+                path, env=env
+            )
             if conflict:
                 return (
                     f"{arg} {path.name}: {conflict}; TauDEM binaries cannot reliably honor "
                     "GDAL_GEOREF_SOURCES overrides without silently writing the embedded GeoTIFF grid"
                 )
-            if env_was_set and not check_pam and selected_engine == HmsTauDEM.ENGINE_TAUDEM:
+            if selected_engine == HmsTauDEM.ENGINE_TAUDEM:
                 aux = path.with_name(path.name + ".aux.xml")
                 if aux.is_file() and HmsTauDEM._pam_aux_geotransform_problem(aux):
-                    return (
-                        f"{arg} {path.name}: GDAL_GEOREF_SOURCES disables PAM for {aux.name}, "
-                        "which older C++ TauDEM GDAL builds ignore"
-                    )
+                    if not pam_enabled or (env_was_set and not pam_in_sources):
+                        return (
+                            f"{arg} {path.name}: PAM georeferencing for {aux.name} is disabled by "
+                            "GDAL_GEOREF_SOURCES/GDAL_PAM_ENABLED, which older C++ TauDEM GDAL builds may ignore"
+                        )
+                    if env_was_set and not pam_before:
+                        try:
+                            has_internal = HmsTauDEM._inspect_tiff_georef(path) is None
+                        except OSError:
+                            has_internal = False
+                        if has_internal:
+                            return (
+                                f"{arg} {path.name}: GDAL_GEOREF_SOURCES ranks INTERNAL ahead of PAM for "
+                                f"{aux.name}, which older C++ TauDEM GDAL builds ignore"
+                            )
         return None
 
     @staticmethod
@@ -685,12 +710,12 @@ class HmsTauDEM:
           ``ModelPixelScaleTag`` + ``ModelTiepointTag``;
         - ``GDAL_GEOREF_SOURCES`` must not override or exclude ``INTERNAL``;
         - no ``.aux.xml`` sidecar may hold an effective PAM ``GeoTransform``
-          ahead of ``INTERNAL``.
+          ahead of ``INTERNAL`` (unless ``GDAL_PAM_ENABLED=NO``).
 
         Args:
             raster_path: Raster to check. It must exist.
             env: Optional child environment overrides (used to inspect
-                ``GDAL_GEOREF_SOURCES``).
+                ``GDAL_GEOREF_SOURCES`` and ``GDAL_PAM_ENABLED``).
 
         Returns:
             A short reason, or ``None`` when taudem-fast can read the raster.
@@ -703,11 +728,13 @@ class HmsTauDEM:
         if tiff_problem:
             return tiff_problem
 
-        conflict, check_pam, _env_was_set = HmsTauDEM._gdal_georef_sources_state(path, env=env)
+        conflict, pam_before, _pam_in_sources, _env_was_set, _pam_enabled = HmsTauDEM._gdal_georef_sources_state(
+            path, env=env
+        )
         if conflict:
             return conflict
 
-        if check_pam:
+        if pam_before:
             aux = path.with_name(path.name + ".aux.xml")
             if aux.is_file():
                 pam_problem = HmsTauDEM._pam_aux_geotransform_problem(aux)
@@ -1525,6 +1552,19 @@ class HmsTauDEM:
 
         Runs on taudem-fast in ``auto`` mode when it is found and can read
         ``fel_path``; otherwise on C++ TauDEM.
+
+        Args:
+            fel_path: Pit-filled DEM raster (``-fel``).
+            ang_path: Output D-infinity flow angle raster (``-ang``).
+            slp_path: Output D-infinity slope raster (``-slp``).
+            **kwargs: Forwarded to ``_run_step`` (requires ``run_root``; optional
+                ``engine``, ``taudem_fast_path``, ``search_paths``, ``threads``,
+                ``mpi_processes``, ``timeout``, ``env``).
+
+        Returns:
+            Machine-readable step result dict (``status``, ``engine``,
+            ``engine_reason``, ``command``, ``outputs``, ``missing_outputs``,
+            ``stdout_log``, ``stderr_log``, ``error``).
         """
         return HmsTauDEM._run_step(
             "dinfflowdir",
@@ -1561,8 +1601,17 @@ class HmsTauDEM:
             stat_method: ``"ave"`` (TauDEM's default), ``"min"`` or ``"max"``.
             dist_method: ``"h"`` (TauDEM's default, horizontal), ``"v"``
                 (vertical), ``"p"`` (Pythagoras) or ``"s"`` (surface).
-            weight_path: Optional weight grid (``-wg``).
+            weight_path: Optional weight grid (``-wg``); not supported with
+                ``dist_method="v"`` (TauDEM ignores ``-wg`` for vertical distance).
             edge_contamination: ``False`` passes ``-nc`` (must be a bool).
+            **kwargs: Forwarded to ``_run_step`` (requires ``run_root``; optional
+                ``engine``, ``taudem_fast_path``, ``search_paths``,
+                ``mpi_processes``, ``timeout``, ``env``).
+
+        Returns:
+            Machine-readable step result dict (``status``, ``engine``,
+            ``engine_reason``, ``command``, ``outputs``, ``missing_outputs``,
+            ``stdout_log``, ``stderr_log``, ``error``).
         """
         if not isinstance(stat_method, str) or stat_method not in HmsTauDEM.DINFDISTDOWN_STAT_METHODS:
             raise ValueError(
@@ -1576,6 +1625,10 @@ class HmsTauDEM:
             raise TypeError(f"edge_contamination must be bool, not {type(edge_contamination).__name__}")
         if weight_path is not None and not str(weight_path).strip():
             raise ValueError("weight_path must be a non-empty path or None")
+        if weight_path is not None and dist_method == "v":
+            raise ValueError(
+                "weight_path is not supported with dist_method='v'; TauDEM ignores -wg for vertical distance"
+            )
 
         args: List[Union[str, Path]] = [
             "-ang", ang_path,
@@ -1667,6 +1720,7 @@ class HmsTauDEM:
         taudem-fast step (see ``_run_step``); the default ``None`` leaves the
         thread count to taudem-fast.
         """
+        HmsTauDEM._taudem_fast_threads(threads, mpi_processes, env)
         dem_path = Path(dem_path)
         outlet_path = Path(outlet_path)
         workspace = HmsTauDEM.create_workspace(workspace_root, run_name=run_name)
