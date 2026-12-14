@@ -25,9 +25,10 @@ falls back. The `TAUDEM_ENGINE` environment variable sets the default engine.
 taudem-fast is found through the `taudem_fast_path` argument (file or folder),
 then the `TAUDEM_FAST_EXE` environment variable, then `search_paths`, then the
 installed `taudem-fast` package, then `PATH`. Each step result records `engine` and `engine_reason`, and the
-manifest's `environment` records `engines`, `engine_reasons` and the
-taudem-fast path, source and version. The INFO log names the engine of each
-step.
+manifest's `environment` records the preflight plan (`engines`, `engine_reasons`,
+and the taudem-fast path, source and version; it inspects the initial DEM for
+`pitremove`, while intermediate rasters are checked as each step runs). The INFO
+log names the engine of each step.
 
 For `run_standard_delineation`, `auto` runs PitRemove, D8FlowDir, AreaD8 and
 Threshold on taudem-fast. MoveOutletsToStreams, StreamNet with the snapped
@@ -39,21 +40,26 @@ starts no MPI launcher. A `streamnet` call without outlets receives
 `dinfflowdir` and `dinfdistdown` have public step wrappers like the D8 tools.
 `dinfflowdir` runs on taudem-fast in `auto` mode; `dinfdistdown` is C++ only.
 Height Above Nearest Drainage (HAND) is `dinfdistdown(..., stat_method="min",
-dist_method="v")`; the defaults are TauDEM's own (`ave`, `h`).
+dist_method="v")`; the defaults are TauDEM's own (`ave`, `h`). Invalid method
+tokens, blank `weight_path`, or non-boolean `edge_contamination` raise before
+launch.
 
 taudem-fast uses every core unless told otherwise. Pass `threads=N` to a step
 or to `run_standard_delineation` to set `RAYON_NUM_THREADS=N` for each
 taudem-fast process, or `threads="mpi_processes"` to use the `mpi_processes`
-count. A `RAYON_NUM_THREADS` already set in `env` or the environment wins. The
-default, `threads=None`, sets nothing. Each taudem-fast step records `threads`
-and `threads_source`.
+count. Any `RAYON_NUM_THREADS` already present in `env` or the environment
+(matched case-insensitively on Windows, including an explicit empty string in
+`env`) wins and is never overwritten. The default, `threads=None`, sets nothing.
+Each taudem-fast step records `threads` and `threads_source`.
 
 In `auto` mode, before choosing taudem-fast, each existing raster input is
-checked with `HmsTauDEM.taudem_fast_input_incompatibility`. It reads only the
-TIFF header and first directory: the input must be a TIFF or BigTIFF, with no,
-LZW or Deflate compression, with its georeferencing in the GeoTIFF tags, and
-no `.aux.xml` sidecar may override the geotransform. Otherwise the step runs on
-C++ TauDEM, whose GDAL reader also reads `.tfw` world files and `.aux.xml`.
+checked with `HmsTauDEM.taudem_fast_input_incompatibility`. It validates the
+TIFF/BigTIFF header, first directory, compression (none, LZW or Deflate),
+embedded GeoTIFF transform tags (`ModelTransformationTag` or
+`ModelPixelScaleTag` + `ModelTiepointTag`), `GDAL_GEOREF_SOURCES` precedence,
+and any `.aux.xml` PAM `GeoTransform` override (case-insensitively). Otherwise
+the step runs on C++ TauDEM, whose GDAL reader honors `.tfw` world files,
+`.aux.xml` overrides, and `GDAL_GEOREF_SOURCES`.
 taudem-fast 0.1.2 and earlier exit 0 on a GeoTIFF georeferenced by a `.tfw`
 and write outputs on the wrong grid
 ([TauDEM-fast#14](https://github.com/gpt-cmdr/TauDEM-fast/issues/14)). The

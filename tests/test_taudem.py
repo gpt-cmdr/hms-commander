@@ -25,22 +25,54 @@ def _no_installed_taudem_fast(monkeypatch):
 def _geotiff_bytes(
     *, compression: int = 1, georeferenced: bool = True, bigtiff: bool = False, order: str = "<"
 ) -> bytes:
-    """Return the header and first directory of a 1x1 GeoTIFF (enough for the input guard)."""
-    tags = [(256, 4, 1), (257, 4, 1), (259, 3, compression)]
+    """Return a valid 1x1 TIFF/BigTIFF header, first IFD, and GeoTIFF scale/tiepoint payloads."""
+    entries: list[tuple[int, int, int, bytes | None]] = [
+        (256, 4, 1, None),
+        (257, 4, 1, None),
+        (259, 3, compression, None),
+    ]
     if georeferenced:
-        tags += [(33550, 12, 0), (33922, 12, 0)]  # pixel scale and tiepoint; values are not read
+        scale_payload = struct.pack(order + "3d", 10.0, 10.0, 0.0)
+        tie_payload = struct.pack(order + "6d", 0.0, 0.0, 0.0, 500000.0, 1800000.0, 0.0)
+        entries.append((33550, 12, 3, scale_payload))
+        entries.append((33922, 12, 6, tie_payload))
     mark = b"II" if order == "<" else b"MM"
     if bigtiff:
-        out = mark + struct.pack(order + "HHHQ", 43, 8, 0, 16) + struct.pack(order + "Q", len(tags))
-        for tag, field_type, value in tags:
-            packed = struct.pack(order + "H", value) + b"\0" * 6 if field_type == 3 else struct.pack(order + "Q", value)
-            out += struct.pack(order + "HHQ", tag, field_type, 1) + packed
-        return out + struct.pack(order + "Q", 0)
-    out = mark + struct.pack(order + "HI", 42, 8) + struct.pack(order + "H", len(tags))
-    for tag, field_type, value in tags:
-        packed = struct.pack(order + "H", value) + b"\0" * 2 if field_type == 3 else struct.pack(order + "I", value)
-        out += struct.pack(order + "HHI", tag, field_type, 1) + packed
-    return out + struct.pack(order + "I", 0)
+        header_size, count_size, entry_size, next_ifd_size = 16, 8, 20, 8
+        out = bytearray(mark + struct.pack(order + "HHHQ", 43, 8, 0, header_size))
+        out += struct.pack(order + "Q", len(entries))
+    else:
+        header_size, count_size, entry_size, next_ifd_size = 8, 2, 12, 4
+        out = bytearray(mark + struct.pack(order + "HI", 42, header_size))
+        out += struct.pack(order + "H", len(entries))
+    data_offset = header_size + count_size + len(entries) * entry_size + next_ifd_size
+    extra = bytearray()
+    for tag, field_type, count_or_val, payload in entries:
+        if payload is not None:
+            val_offset = data_offset + len(extra)
+            extra += payload
+            if bigtiff:
+                out += struct.pack(order + "HHQQ", tag, field_type, count_or_val, val_offset)
+            else:
+                out += struct.pack(order + "HHII", tag, field_type, count_or_val, val_offset)
+        else:
+            if bigtiff:
+                packed = (
+                    struct.pack(order + "H", count_or_val) + b"\0" * 6
+                    if field_type == 3
+                    else struct.pack(order + "Q", count_or_val)
+                )
+                out += struct.pack(order + "HHQ", tag, field_type, 1) + packed
+            else:
+                packed = (
+                    struct.pack(order + "H", count_or_val) + b"\0" * 2
+                    if field_type == 3
+                    else struct.pack(order + "I", count_or_val)
+                )
+                out += struct.pack(order + "HHI", tag, field_type, 1) + packed
+    out += struct.pack(order + ("Q" if bigtiff else "I"), 0)
+    out += extra
+    return bytes(out)
 
 
 def _create_fake_taudem_fast(tmp_path: Path) -> Path:
@@ -858,3 +890,185 @@ def test_input_guard_matches_gdal_on_real_rasters(tmp_path):
 
     assert HmsTauDEM.taudem_fast_input_incompatibility(internal) is None
     assert "sidecar.tfw" in HmsTauDEM.taudem_fast_input_incompatibility(sidecar)
+
+    # Lowercase <geotransform> in real PAM .aux.xml is honored by GDAL and must trigger fallback.
+    pam_target = tmp_path / "pam_lower.tif"
+    with rasterio.open(pam_target, "w", crs="EPSG:26916", transform=transform, compress="lzw", **profile) as dst:
+        dst.write(data, 1)
+    (tmp_path / "pam_lower.tif.aux.xml").write_text(
+        "<PAMDataset><geotransform>400000, 12, 0, 1700000, 0, -12</geotransform></PAMDataset>",
+        encoding="utf-8",
+    )
+    with rasterio.open(pam_target) as gdal_pam:
+        assert gdal_pam.transform == from_origin(400000.0, 1700000.0, 12.0, 12.0)
+    assert "pam_lower.tif.aux.xml" in HmsTauDEM.taudem_fast_input_incompatibility(pam_target)
+
+
+def test_input_guard_pam_xml_precision_and_gdal_georef_sources(tmp_path):
+    tif = tmp_path / "dem.tif"
+    tif.write_bytes(_geotiff_bytes())
+    aux = tmp_path / "dem.tif.aux.xml"
+
+    # Comments, similarly named elements, empty elements, and malformed XML must not false-trigger.
+    for benign in (
+        "<PAMDataset><!-- <GeoTransform>0, 1, 0, 0, 0, -1</GeoTransform> --></PAMDataset>",
+        "<PAMDataset><GeoTransformExtra>0, 1, 0, 0, 0, -1</GeoTransformExtra></PAMDataset>",
+        "<PAMDataset><GeoTransform>   </GeoTransform></PAMDataset>",
+        "<PAMDataset><GeoTransform>not-valid-xml",
+        "<PAMDataset xmlns='http://example.com'><GeoTransform>0, 1, 0, 0, 0, -1</GeoTransform></PAMDataset>",
+    ):
+        aux.write_text(benign, encoding="utf-8")
+        assert HmsTauDEM.taudem_fast_input_incompatibility(tif) is None
+
+    # Case-insensitive lowercase <geotransform> triggers fallback.
+    aux.write_text(
+        "<PAMDataset><geotransform>400000, 12, 0, 1700000, 0, -12</geotransform></PAMDataset>",
+        encoding="utf-8",
+    )
+    assert "dem.tif.aux.xml" in HmsTauDEM.taudem_fast_input_incompatibility(tif)
+    # GDAL_GEOREF_SOURCES=INTERNAL suppresses PAM override.
+    assert HmsTauDEM.taudem_fast_input_incompatibility(tif, env={"GDAL_GEOREF_SOURCES": "INTERNAL"}) is None
+    aux.unlink()
+
+    # GDAL_GEOREF_SOURCES=WORLDFILE,INTERNAL makes a .tfw authoritative even with internal tags.
+    (tmp_path / "dem.tfw").write_text("12\n0\n0\n-12\n400006\n1699994\n", encoding="utf-8")
+    assert HmsTauDEM.taudem_fast_input_incompatibility(tif) is None
+    problem = HmsTauDEM.taudem_fast_input_incompatibility(
+        tif, env={"GDAL_GEOREF_SOURCES": "WORLDFILE,INTERNAL"}
+    )
+    assert problem is not None and "dem.tfw" in problem
+    # Excluding INTERNAL altogether always triggers fallback.
+    assert HmsTauDEM.taudem_fast_input_incompatibility(tif, env={"GDAL_GEOREF_SOURCES": "WORLDFILE"}) is not None
+
+
+def test_input_guard_rejects_malformed_tiff_and_bigtiff_headers(tmp_path):
+    # BigTIFF with IFD offset outside signed int64 seek range must return a reason, never raise ValueError.
+    huge_offset = tmp_path / "huge_offset.tif"
+    huge_offset.write_bytes(b"II" + struct.pack("<HHHQ", 43, 8, 0, 2**63 + 16))
+    assert HmsTauDEM.taudem_fast_input_incompatibility(huge_offset) is not None
+
+    # Invalid BigTIFF offset-width field (4 instead of 8).
+    bad_width = tmp_path / "bad_width.tif"
+    bad_width.write_bytes(b"II" + struct.pack("<HHHQ", 43, 4, 0, 16) + b"\0" * 32)
+    assert HmsTauDEM.taudem_fast_input_incompatibility(bad_width) is not None
+
+    # Truncated IFD (declares 10 entries, file ends early).
+    trunc = tmp_path / "trunc.tif"
+    trunc.write_bytes(b"II" + struct.pack("<HIH", 42, 8, 10) + b"\0" * 24)
+    assert HmsTauDEM.taudem_fast_input_incompatibility(trunc) is not None
+
+    # Compression=0 must be rejected (not coerced to 1 via `or 1`).
+    comp_zero = tmp_path / "comp0.tif"
+    comp_zero.write_bytes(_geotiff_bytes(compression=0))
+    assert "compression 0" in HmsTauDEM.taudem_fast_input_incompatibility(comp_zero).lower()
+
+    # Duplicate compression tag, non-scalar compression, wrong type, zero-count ModelTransformationTag.
+    dup_comp = tmp_path / "dup_comp.tif"
+    dup_comp.write_bytes(
+        b"II" + struct.pack("<HIH", 42, 8, 2)
+        + struct.pack("<HHIH2x", 259, 3, 1, 1)
+        + struct.pack("<HHIH2x", 259, 3, 1, 5)
+        + struct.pack("<I", 0)
+    )
+    assert HmsTauDEM.taudem_fast_input_incompatibility(dup_comp) is not None
+
+    zero_transform = tmp_path / "zero_transform.tif"
+    zero_transform.write_bytes(
+        b"II" + struct.pack("<HIH", 42, 8, 1)
+        + struct.pack("<HHII", 34264, 12, 0, 0)
+        + struct.pack("<I", 0)
+    )
+    assert HmsTauDEM.taudem_fast_input_incompatibility(zero_transform) is not None
+
+
+def test_dinfdistdown_validates_methods_and_options(tmp_path):
+    base = dict(ang_path="a.tif", fel_path="f.tif", src_path="s.tif", dd_path="d.tif", run_root=tmp_path)
+    with pytest.raises(ValueError, match="stat_method"):
+        HmsTauDEM.dinfdistdown(**base, stat_method="mim")
+    with pytest.raises(ValueError, match="dist_method"):
+        HmsTauDEM.dinfdistdown(**base, dist_method="vertical")
+    with pytest.raises(ValueError, match="weight_path"):
+        HmsTauDEM.dinfdistdown(**base, weight_path="   ")
+    with pytest.raises(TypeError, match="edge_contamination"):
+        HmsTauDEM.dinfdistdown(**base, edge_contamination="False")  # type: ignore[arg-type]
+
+
+def test_relative_outputs_resolve_against_run_root_and_log_call_present(tmp_path):
+    tools_dir = _create_fake_taudem_tools(tmp_path)
+    fast = _create_fake_taudem_fast(tmp_path)
+    run_root = tmp_path / "run_rel"
+    run_root.mkdir()
+    (run_root / "fel.tif").write_bytes(_geotiff_bytes())
+    (run_root / "src.tif").write_bytes(_geotiff_bytes())
+
+    dinf = HmsTauDEM.dinfflowdir("fel.tif", "ang.tif", "slp.tif", run_root=run_root, taudem_fast_path=fast)
+    assert dinf["status"] == "completed"
+    assert dinf["missing_outputs"] == []
+    assert Path(dinf["outputs"]["ang"]) == run_root / "ang.tif"
+    assert (run_root / "ang.tif").is_file() and (run_root / "slp.tif").is_file()
+
+    dd = HmsTauDEM.dinfdistdown(
+        "ang.tif", "fel.tif", "src.tif", "dd.tif",
+        stat_method="min", dist_method="v", run_root=run_root, search_paths=[tools_dir],
+    )
+    assert dd["status"] == "completed"
+    assert dd["missing_outputs"] == []
+    assert Path(dd["outputs"]["dd"]) == run_root / "dd.tif"
+    assert (run_root / "dd.tif").is_file()
+
+    # HMS-API-04: both public wrappers carry @log_call.
+    assert hasattr(HmsTauDEM.dinfflowdir, "__wrapped__")
+    assert hasattr(HmsTauDEM.dinfdistdown, "__wrapped__")
+
+
+def test_rayon_env_precedence_and_upfront_threads_validation(tmp_path, monkeypatch):
+    fast = _create_fake_taudem_fast(tmp_path)
+    run_root = tmp_path / "run_threads"
+    run_root.mkdir()
+    fel = run_root / "fel.tif"
+    fel.write_bytes(_geotiff_bytes())
+
+    # Invalid threads always raises even when RAYON_NUM_THREADS is already set.
+    monkeypatch.setenv("RAYON_NUM_THREADS", "7")
+    with pytest.raises(ValueError, match="threads="):
+        HmsTauDEM.dinfflowdir(fel, run_root / "a0.tif", run_root / "s0.tif", run_root=run_root, taudem_fast_path=fast, threads=0)
+    with pytest.raises(ValueError, match="threads="):
+        HmsTauDEM.dinfflowdir(fel, run_root / "a0.tif", run_root / "s0.tif", run_root=run_root, taudem_fast_path=fast, threads=True)
+
+    # Explicit empty string in env wins over inherited value and threads=3.
+    res_empty = HmsTauDEM.dinfflowdir(
+        fel, run_root / "a1.tif", run_root / "s1.tif", run_root=run_root,
+        taudem_fast_path=fast, threads=3, env={"RAYON_NUM_THREADS": ""},
+    )
+    assert res_empty["status"] == "completed"
+    assert res_empty["threads"] is None and "''" in res_empty["threads_source"]
+    assert "RAYON_NUM_THREADS=\n" in Path(res_empty["stdout_log"]).read_text(encoding="utf-8")
+
+    # On Windows, lowercase rayon_num_threads in env overrides inherited RAYON_NUM_THREADS and beats threads=3.
+    if os.name == "nt":
+        res_case = HmsTauDEM.dinfflowdir(
+            fel, run_root / "a2.tif", run_root / "s2.tif", run_root=run_root,
+            taudem_fast_path=fast, threads=3, env={"rayon_num_threads": "9"},
+        )
+        assert res_case["status"] == "completed"
+        assert res_case["threads"] is None and "9" in res_case["threads_source"]
+        assert "RAYON_NUM_THREADS=9\n" in Path(res_case["stdout_log"]).read_text(encoding="utf-8")
+
+
+def test_standard_delineation_preflight_checks_initial_dem(tmp_path, monkeypatch):
+    fast = _create_fake_taudem_fast(tmp_path)
+    dem_path, outlet_path = _prepared_inputs(tmp_path)
+    dem_path.write_bytes(_geotiff_bytes(georeferenced=False))
+    dem_path.with_suffix(".tfw").write_text("1\n0\n0\n-1\n0.5\n0.5\n", encoding="utf-8")
+
+    # Simulate an environment with taudem-fast only and no C++ TauDEM binaries.
+    monkeypatch.setattr(HmsTauDEM, "find_executable", staticmethod(lambda *args, **kwargs: None))
+    result = HmsTauDEM.run_standard_delineation(
+        workspace_root=tmp_path / "study_preflight", dem_path=dem_path, outlet_path=outlet_path,
+        threshold_value=5000, search_paths=[tmp_path / "empty_tools"], taudem_fast_path=fast,
+    )
+    assert result["status"] == "failed"
+    env_plan = result["manifest"]["environment"]
+    assert env_plan["available"] is False
+    assert env_plan["engines"]["pitremove"] == "taudem"
+    assert "pitremove" in env_plan["missing_tools"]

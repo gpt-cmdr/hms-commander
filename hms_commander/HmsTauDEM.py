@@ -35,10 +35,13 @@ the engine that ran it and the reason.
 
 from __future__ import annotations
 
-import os
 import json
+import math
+import os
 import shutil
+import struct
 import subprocess
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, distribution, version
@@ -116,6 +119,10 @@ class HmsTauDEM:
     }
     # TIFF compression codes taudem-fast reads: none, LZW, Deflate (Adobe and old codes).
     TAUDEM_FAST_COMPRESSIONS: Mapping[int, str] = {1: "none", 5: "LZW", 8: "Deflate", 32946: "Deflate"}
+    DINFDISTDOWN_STAT_METHODS: Tuple[str, ...] = ("ave", "min", "max")
+    DINFDISTDOWN_DIST_METHODS: Tuple[str, ...] = ("h", "v", "p", "s")
+    _TIFF_MAX_IFD_ENTRIES: int = 4096
+    _PAM_MAX_BYTES: int = 2 * 1024 * 1024
     RAYON_THREADS_ENV_VAR = "RAYON_NUM_THREADS"
     THREADS_FROM_MPI = "mpi_processes"
     _ENGINE_ALIASES: Mapping[str, str] = {
@@ -300,6 +307,7 @@ class HmsTauDEM:
         search_paths: Optional[Sequence[Union[str, Path]]] = None,
         check_inputs: bool = True,
         working_dir: Optional[Union[str, Path]] = None,
+        env: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, Any]:
         """Choose the engine for one TauDEM tool call.
 
@@ -333,7 +341,7 @@ class HmsTauDEM:
         if unsupported is None:
             fast_path, fast_source = HmsTauDEM._resolve_taudem_fast(taudem_fast_path, search_paths)
         if unsupported is None and fast_path is not None and check_inputs:
-            problem = HmsTauDEM._taudem_fast_input_problem(tool, args, working_dir)
+            problem = HmsTauDEM._taudem_fast_input_problem(tool, args, working_dir, env=env)
             if problem and requested == HmsTauDEM.ENGINE_AUTO:
                 selection["reason"] = f"C++ TauDEM fallback: {problem}"
                 return selection
@@ -362,6 +370,8 @@ class HmsTauDEM:
         tool: str,
         args: Sequence[Union[str, Path, int, float]],
         working_dir: Optional[Union[str, Path]] = None,
+        *,
+        env: Optional[Mapping[str, str]] = None,
     ) -> Optional[str]:
         """Return the first reason an existing raster input of ``tool`` is unsafe for taudem-fast."""
         flags = HmsTauDEM.TAUDEM_FAST_INPUT_OPTIONS.get(str(tool).lower(), ())
@@ -374,101 +384,274 @@ class HmsTauDEM:
                 path = Path(working_dir) / path
             if not path.is_file():
                 continue  # produced by an earlier step or missing; nothing to check yet
-            problem = HmsTauDEM.taudem_fast_input_incompatibility(path)
+            problem = HmsTauDEM.taudem_fast_input_incompatibility(path, env=env)
             if problem:
                 return f"{arg} {path.name}: {problem}"
         return None
 
     @staticmethod
-    def _tiff_tags(path: Path) -> Optional[Dict[int, Optional[int]]]:
-        """Read the first IFD of a TIFF or BigTIFF: ``{tag: inline SHORT/LONG value or None}``.
+    def _lookup_env(
+        mapping: Mapping[str, str],
+        var_name: str,
+    ) -> Tuple[bool, Optional[str]]:
+        """Lookup an environment variable, case-insensitively on Windows."""
+        if os.name == "nt":
+            target = var_name.upper()
+            found = False
+            value: Optional[str] = None
+            for key, val in mapping.items():
+                if key.upper() == target:
+                    found = True
+                    value = str(val)
+            return found, value
+        if var_name in mapping:
+            return True, str(mapping[var_name])
+        return False, None
 
-        Returns ``None`` when the file is not a TIFF. Only the header and the first
-        directory are read, so the check costs a few kilobytes of I/O.
+    @staticmethod
+    def _worldfile_sidecars(path: Path) -> List[str]:
+        candidates = (".tfw", ".tifw", ".wld", ".TFW", ".TIFW", ".WLD")
+        found: List[str] = []
+        seen = set()
+        for suffix in candidates:
+            sidecar = path.with_suffix(suffix)
+            key = sidecar.name.lower() if os.name == "nt" else sidecar.name
+            if key not in seen and sidecar.is_file():
+                seen.add(key)
+                found.append(sidecar.name)
+        return found
+
+    @staticmethod
+    def _read_tiff_doubles(
+        handle: Any,
+        file_size: int,
+        header_size: int,
+        order: str,
+        field_type: int,
+        value_count: int,
+        value_bytes: bytes,
+        entry_size: int,
+    ) -> Optional[Tuple[float, ...]]:
+        """Read and validate a TIFF DOUBLE array tag within file bounds."""
+        if field_type != 12 or value_count <= 0 or value_count > 6000:
+            return None
+        byte_len = value_count * 8
+        if entry_size == 20 and byte_len <= 8:
+            raw = value_bytes[:byte_len]
+        else:
+            offset_fmt = "I" if entry_size == 12 else "Q"
+            val_offset = struct.unpack(order + offset_fmt, value_bytes[:4 if entry_size == 12 else 8])[0]
+            if val_offset < header_size or val_offset + byte_len > file_size:
+                return None
+            handle.seek(val_offset)
+            raw = handle.read(byte_len)
+            if len(raw) != byte_len:
+                return None
+        values = struct.unpack(f"{order}{value_count}d", raw)
+        if not all(math.isfinite(v) for v in values):
+            return None
+        return values
+
+    @staticmethod
+    def _inspect_tiff_georef(path: Path) -> Optional[str]:
+        """Inspect a TIFF/BigTIFF header, first IFD, compression and GeoTIFF transform tags.
+
+        Returns ``None`` when the TIFF header, compression and embedded GeoTIFF
+        georeferencing are valid for taudem-fast, or a short incompatibility reason.
         """
-        import struct
-
         with open(path, "rb") as handle:
+            file_size = os.fstat(handle.fileno()).st_size
             header = handle.read(16)
             if len(header) < 8 or header[:2] not in (b"II", b"MM"):
-                return None
+                return "not a GeoTIFF"
             order = "<" if header[:2] == b"II" else ">"
             magic = struct.unpack(order + "H", header[2:4])[0]
             if magic == 42:
+                header_size = 8
                 offset = struct.unpack(order + "I", header[4:8])[0]
                 count_fmt, entry_size, count_fmt_size = "H", 12, 2
-            elif magic == 43 and len(header) >= 16:
+            elif magic == 43:
+                if len(header) < 16:
+                    return "truncated BigTIFF header"
+                offset_size, reserved = struct.unpack(order + "HH", header[4:8])
+                if offset_size != 8 or reserved != 0:
+                    return "invalid BigTIFF header"
+                header_size = 16
                 offset = struct.unpack(order + "Q", header[8:16])[0]
                 count_fmt, entry_size, count_fmt_size = "Q", 20, 8
             else:
-                return None
+                return "not a GeoTIFF"
+
+            if offset < header_size or offset + count_fmt_size > file_size:
+                return "malformed TIFF IFD offset"
             handle.seek(offset)
             raw_count = handle.read(count_fmt_size)
-            if len(raw_count) < count_fmt_size:
-                return None
-            count = min(struct.unpack(order + count_fmt, raw_count)[0], 4096)
+            if len(raw_count) != count_fmt_size:
+                return "truncated TIFF IFD header"
+            count = struct.unpack(order + count_fmt, raw_count)[0]
+            if count > HmsTauDEM._TIFF_MAX_IFD_ENTRIES:
+                return f"TIFF IFD has {count} entries (exceeds {HmsTauDEM._TIFF_MAX_IFD_ENTRIES}-entry guard)"
+            if offset + count_fmt_size + count * entry_size > file_size:
+                return "truncated TIFF IFD"
             entries = handle.read(count * entry_size)
-        tags: Dict[int, Optional[int]] = {}
-        for start in range(0, len(entries) - entry_size + 1, entry_size):
-            tag, field_type = struct.unpack(order + "HH", entries[start:start + 4])
-            value_bytes = entries[start + (8 if entry_size == 12 else 12):start + entry_size]
-            value: Optional[int] = None
-            if field_type == 3:  # SHORT, first value inline
-                value = struct.unpack(order + "H", value_bytes[:2])[0]
-            elif field_type == 4:  # LONG, first value inline
-                value = struct.unpack(order + "I", value_bytes[:4])[0]
-            tags[tag] = value
-        return tags
+            if len(entries) != count * entry_size:
+                return "truncated TIFF IFD"
+
+            seen_relevant: Dict[int, Tuple[int, int, bytes]] = {}
+            relevant_tags = {259, 33550, 33922, 34264}
+            for start in range(0, len(entries), entry_size):
+                if entry_size == 12:
+                    tag, field_type, value_count = struct.unpack(order + "HHI", entries[start:start + 8])
+                    value_bytes = entries[start + 8:start + 12]
+                else:
+                    tag, field_type, value_count = struct.unpack(order + "HHQ", entries[start:start + 12])
+                    value_bytes = entries[start + 12:start + 20]
+                if tag in relevant_tags:
+                    if tag in seen_relevant:
+                        return f"duplicate TIFF tag {tag}"
+                    seen_relevant[tag] = (field_type, value_count, value_bytes)
+
+            if 259 in seen_relevant:
+                comp_type, comp_count, comp_bytes = seen_relevant[259]
+                if comp_type != 3 or comp_count != 1:
+                    return "malformed TIFF Compression tag"
+                compression = struct.unpack(order + "H", comp_bytes[:2])[0]
+            else:
+                compression = 1
+            if compression not in HmsTauDEM.TAUDEM_FAST_COMPRESSIONS:
+                return f"TIFF compression {compression} is not none, LZW or Deflate"
+
+            has_valid_transform = False
+            if 34264 in seen_relevant:
+                ft, vc, vb = seen_relevant[34264]
+                matrix = HmsTauDEM._read_tiff_doubles(handle, file_size, header_size, order, ft, vc, vb, entry_size)
+                if matrix is None or len(matrix) != 16:
+                    return "malformed GeoTIFF ModelTransformationTag"
+                det = matrix[0] * matrix[5] - matrix[1] * matrix[4]
+                if det == 0.0:
+                    return "degenerate GeoTIFF ModelTransformationTag"
+                has_valid_transform = True
+
+            has_scale = 33550 in seen_relevant
+            has_tiepoint = 33922 in seen_relevant
+            if has_scale and has_tiepoint:
+                s_ft, s_vc, s_vb = seen_relevant[33550]
+                t_ft, t_vc, t_vb = seen_relevant[33922]
+                scale = HmsTauDEM._read_tiff_doubles(handle, file_size, header_size, order, s_ft, s_vc, s_vb, entry_size)
+                tie = HmsTauDEM._read_tiff_doubles(handle, file_size, header_size, order, t_ft, t_vc, t_vb, entry_size)
+                if scale is None or len(scale) != 3 or scale[0] <= 0.0 or scale[1] <= 0.0:
+                    return "malformed GeoTIFF ModelPixelScaleTag"
+                if tie is None or len(tie) < 6 or len(tie) % 6 != 0:
+                    return "malformed GeoTIFF ModelTiepointTag"
+                has_valid_transform = True
+
+            if not has_valid_transform:
+                sidecars = HmsTauDEM._worldfile_sidecars(path)
+                where = f" (GDAL reads it from {sidecars[0]})" if sidecars else ""
+                return f"georeferencing is not stored in the GeoTIFF{where}"
+        return None
+
+    @staticmethod
+    def _pam_aux_geotransform_problem(aux_path: Path) -> Optional[str]:
+        """Return a reason if a PAM ``.aux.xml`` sidecar supplies an effective GeoTransform."""
+        try:
+            size = aux_path.stat().st_size
+            if size > HmsTauDEM._PAM_MAX_BYTES:
+                return f"{aux_path.name} exceeds {HmsTauDEM._PAM_MAX_BYTES // (1024 * 1024)} MiB; falling back to C++ TauDEM"
+            raw = aux_path.read_bytes()
+        except OSError as exc:
+            return f"cannot read {aux_path.name} ({exc})"
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError:
+            return None  # GDAL ignores malformed PAM XML
+        if root.tag.startswith("{") or root.tag.lower() != "pamdataset":
+            return None
+        for child in root:
+            if child.tag.startswith("{") or child.tag.lower() != "geotransform":
+                continue
+            text = (child.text or "").strip()
+            if not text:
+                continue
+            parts = [item.strip() for item in text.split(",")]
+            if len(parts) != 6:
+                continue
+            try:
+                values = [float(item) for item in parts]
+            except ValueError:
+                continue
+            if all(math.isfinite(v) for v in values):
+                return f"{aux_path.name} overrides the GeoTIFF's geotransform"
+        return None
 
     @staticmethod
     @log_call
-    def taudem_fast_input_incompatibility(raster_path: Union[str, Path]) -> Optional[str]:
+    def taudem_fast_input_incompatibility(
+        raster_path: Union[str, Path],
+        *,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> Optional[str]:
         """Return why taudem-fast may misread a raster input, or ``None`` if it reads it like GDAL.
 
         taudem-fast reads GeoTIFFs only and takes the georeferencing from the
         GeoTIFF tags. GDAL, and so C++ TauDEM, also reads a ``.tfw``/``.wld``
         world file when the tags are missing and a ``GeoTransform`` in a
-        ``.aux.xml`` sidecar over the tags. Older taudem-fast versions exit 0 on
-        such inputs and write outputs on the wrong grid (gpt-cmdr/TauDEM-fast#14).
-        The check reads only the TIFF header and first directory:
+        ``.aux.xml`` sidecar over the tags, and honors ``GDAL_GEOREF_SOURCES``.
+        Older taudem-fast versions exit 0 on such inputs and write outputs on
+        the wrong grid (gpt-cmdr/TauDEM-fast#14). The check reads only the TIFF
+        header, first directory, transform tags, and any ``.aux.xml`` sidecar:
 
-        - the file must be a TIFF or BigTIFF;
+        - the file must be a valid TIFF or BigTIFF;
         - its compression must be none, LZW or Deflate;
-        - it must carry ``ModelTransformationTag`` or both ``ModelPixelScaleTag``
-          and ``ModelTiepointTag``;
-        - no ``.aux.xml`` sidecar may hold a ``GeoTransform``.
+        - it must carry a valid ``ModelTransformationTag`` or valid
+          ``ModelPixelScaleTag`` + ``ModelTiepointTag``;
+        - ``GDAL_GEOREF_SOURCES`` must not override or exclude ``INTERNAL``;
+        - no ``.aux.xml`` sidecar may hold an effective PAM ``GeoTransform``
+          ahead of ``INTERNAL``.
 
         Args:
             raster_path: Raster to check. It must exist.
+            env: Optional child environment overrides (used to inspect
+                ``GDAL_GEOREF_SOURCES``).
 
         Returns:
             A short reason, or ``None`` when taudem-fast can read the raster.
         """
         path = Path(raster_path)
         try:
-            tags = HmsTauDEM._tiff_tags(path)
+            tiff_problem = HmsTauDEM._inspect_tiff_georef(path)
         except OSError as exc:
             return f"cannot read the raster header ({exc})"
-        if tags is None:
-            return "not a GeoTIFF"
-        compression = tags.get(259) or 1
-        if compression not in HmsTauDEM.TAUDEM_FAST_COMPRESSIONS:
-            return f"TIFF compression {compression} is not none, LZW or Deflate"
-        if 34264 not in tags and not (33550 in tags and 33922 in tags):
-            sidecars = [
-                path.with_suffix(suffix).name
-                for suffix in (".tfw", ".tifw", ".wld", ".TFW", ".WLD")
-                if path.with_suffix(suffix).is_file()
-            ]
-            where = f" (GDAL reads it from {sidecars[0]})" if sidecars else ""
-            return f"georeferencing is not stored in the GeoTIFF{where}"
-        aux = path.with_name(path.name + ".aux.xml")
-        if aux.is_file():
-            try:
-                if "<GeoTransform" in aux.read_text(encoding="utf-8", errors="replace"):
-                    return f"{aux.name} overrides the GeoTIFF's geotransform"
-            except OSError:
-                pass
+        if tiff_problem:
+            return tiff_problem
+
+        merged_env = HmsTauDEM._runtime_env(env=env)
+        has_sources, raw_sources = HmsTauDEM._lookup_env(merged_env, "GDAL_GEOREF_SOURCES")
+        check_pam = True
+        if has_sources and raw_sources and raw_sources.strip():
+            tokens = [tok.strip().upper() for tok in raw_sources.split(",") if tok.strip()]
+            if "INTERNAL" not in tokens:
+                return f"GDAL_GEOREF_SOURCES={raw_sources} excludes INTERNAL GeoTIFF georeferencing"
+            internal_idx = tokens.index("INTERNAL")
+            preceding = tokens[:internal_idx]
+            if "WORLDFILE" in preceding:
+                sidecars = HmsTauDEM._worldfile_sidecars(path)
+                if sidecars:
+                    return f"GDAL_GEOREF_SOURCES={raw_sources} prefers {sidecars[0]} over INTERNAL GeoTIFF tags"
+            if "TABFILE" in preceding:
+                if any(path.with_suffix(ext).is_file() for ext in (".tab", ".TAB")):
+                    return f"GDAL_GEOREF_SOURCES={raw_sources} prefers TAB sidecar over INTERNAL GeoTIFF tags"
+            unknown_before = [tok for tok in preceding if tok not in {"PAM", "WORLDFILE", "TABFILE", "NONE"}]
+            if unknown_before:
+                return f"GDAL_GEOREF_SOURCES={raw_sources} has non-internal source before INTERNAL"
+            check_pam = "PAM" in preceding
+
+        if check_pam:
+            aux = path.with_name(path.name + ".aux.xml")
+            if aux.is_file():
+                pam_problem = HmsTauDEM._pam_aux_geotransform_problem(aux)
+                if pam_problem:
+                    return pam_problem
         return None
 
     @staticmethod
@@ -477,22 +660,41 @@ class HmsTauDEM:
         mpi_processes: Optional[int],
         env: Optional[Mapping[str, str]],
     ) -> Tuple[Optional[int], str]:
-        """Return ``(thread count to set or None, source)`` for a taudem-fast child process."""
-        var = HmsTauDEM.RAYON_THREADS_ENV_VAR
-        caller_value = (env or {}).get(var) or os.environ.get(var)
-        if caller_value:
-            return None, f"{var}={caller_value} set by the caller"
+        """Return ``(thread count to set or None, source)`` for a taudem-fast child process.
+
+        Validates ``threads`` before checking caller environment overrides, and
+        resolves ``RAYON_NUM_THREADS`` against the merged child environment
+        (case-insensitively on Windows). Any explicit ``RAYON_NUM_THREADS``
+        present in the merged child environment (including an empty string in
+        ``env``) is preserved verbatim.
+        """
+        requested_threads: Optional[int]
+        requested_source: str
         if threads is None:
-            return None, "not set; taudem-fast uses every core"
-        if threads == HmsTauDEM.THREADS_FROM_MPI:
-            if mpi_processes is None or int(mpi_processes) < 1:
-                return None, "threads='mpi_processes' without mpi_processes; taudem-fast uses every core"
-            return max(int(mpi_processes), 1), "mpi_processes"
-        if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
+            requested_threads = None
+            requested_source = "not set; taudem-fast uses every core"
+        elif threads == HmsTauDEM.THREADS_FROM_MPI:
+            if mpi_processes is None or isinstance(mpi_processes, bool) or int(mpi_processes) < 1:
+                requested_threads = None
+                requested_source = "threads='mpi_processes' without mpi_processes; taudem-fast uses every core"
+            else:
+                requested_threads = max(int(mpi_processes), 1)
+                requested_source = "mpi_processes"
+        elif isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
             raise ValueError(
                 f"threads={threads!r}: use a positive integer, {HmsTauDEM.THREADS_FROM_MPI!r} or None"
             )
-        return threads, "threads"
+        else:
+            requested_threads = threads
+            requested_source = "threads"
+
+        var = HmsTauDEM.RAYON_THREADS_ENV_VAR
+        merged_env = HmsTauDEM._runtime_env(env=env)
+        present, caller_value = HmsTauDEM._lookup_env(merged_env, var)
+        if present:
+            shown = caller_value if caller_value else "''"
+            return None, f"{var}={shown} set by the caller"
+        return requested_threads, requested_source
 
     @staticmethod
     def _utc_now() -> str:
@@ -634,16 +836,21 @@ class HmsTauDEM:
         *,
         engine: Optional[str] = None,
         taudem_fast_path: Optional[Union[str, Path]] = None,
-        tool_options: Optional[Mapping[str, Sequence[str]]] = None,
+        tool_options: Optional[Mapping[str, Sequence[Union[str, Path]]]] = None,
+        working_dir: Optional[Union[str, Path]] = None,
+        env: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, Any]:
         """Validate TauDEM tool discovery for the requested workflow.
 
-        Each tool is planned on an engine (see ``resolve_engine``). ``tools``
-        maps a tool to the executable that will run it: taudem-fast for tools it
-        runs, the C++ executable otherwise. ``mpiexec`` is required only when
-        ``mpi_processes`` is set and at least one tool runs on C++ TauDEM.
-        ``tool_options`` lists options a tool will be called with (for example
-        ``{"streamnet": ["-o"]}``) so the plan matches the run.
+        Each tool is planned on an engine (see ``resolve_engine``). The returned
+        ``engines`` map is a preflight plan: it inspects any existing raster
+        inputs named in ``tool_options`` (such as ``{"pitremove": ("-z", dem)}``),
+        while later intermediate rasters are checked when each step runs.
+        ``tools`` maps a tool to the executable that will run it: taudem-fast
+        for tools it runs, the C++ executable otherwise. ``mpiexec`` is required
+        only when ``mpi_processes`` is set and at least one tool runs on C++
+        TauDEM. ``tool_options`` lists options a tool will be called with (for
+        example ``{"streamnet": ["-o"]}``) so the plan matches the run.
         """
         tools = list(required_tools or HmsTauDEM.STANDARD_STEP_ORDER)
         requested = HmsTauDEM.normalize_engine(engine)
@@ -665,6 +872,8 @@ class HmsTauDEM:
                 engine=requested,
                 taudem_fast_path=taudem_fast_path,
                 search_paths=search_paths,
+                working_dir=working_dir,
+                env=env,
             )
             engine_reasons[tool] = selection["error"] or selection["reason"]
             if selection["error"]:
@@ -732,11 +941,40 @@ class HmsTauDEM:
         """Build the runtime environment for TauDEM subprocesses."""
         runtime_env = os.environ.copy()
         if env:
-            runtime_env.update({key: str(value) for key, value in env.items()})
+            if os.name == "nt":
+                upper_map = {k.upper(): k for k in runtime_env}
+                for key, value in env.items():
+                    existing = upper_map.get(key.upper())
+                    if existing is not None and existing != key:
+                        del runtime_env[existing]
+                    runtime_env[key] = str(value)
+                    upper_map[key.upper()] = key
+            else:
+                runtime_env.update({key: str(value) for key, value in env.items()})
         candidate_paths = [str(path) for path in HmsTauDEM._candidate_search_paths(search_paths)]
         if candidate_paths:
-            runtime_env["PATH"] = os.pathsep.join(candidate_paths + [runtime_env.get("PATH", "")])
+            path_key = "PATH"
+            if os.name == "nt":
+                for k in runtime_env:
+                    if k.upper() == "PATH":
+                        path_key = k
+                        break
+            runtime_env[path_key] = os.pathsep.join(candidate_paths + [runtime_env.get(path_key, "")])
         return runtime_env
+
+    @staticmethod
+    def _resolve_output_paths(
+        expected_outputs: Optional[Mapping[str, Union[str, Path]]],
+        run_root: Path,
+    ) -> Dict[str, Path]:
+        """Resolve expected step output paths against the subprocess working directory."""
+        resolved: Dict[str, Path] = {}
+        for name, raw_path in (expected_outputs or {}).items():
+            path = Path(raw_path)
+            if not path.is_absolute():
+                path = run_root / path
+            resolved[name] = path
+        return resolved
 
     @staticmethod
     def _standard_output_paths(run_root: Path, outlet_path: Union[str, Path]) -> Dict[str, Path]:
@@ -871,9 +1109,11 @@ class HmsTauDEM:
                 taudem_fast_path=taudem_fast_path,
                 search_paths=search_paths,
                 working_dir=run_root,
+                env=env,
             )
         selected_engine = selection["engine"]
         engine_fields = {"engine": selected_engine, "engine_reason": selection["error"] or selection["reason"]}
+        resolved_outputs = HmsTauDEM._resolve_output_paths(expected_outputs, run_root)
 
         def early_failure(error_message: str) -> Dict[str, Any]:
             stdout_path.write_text("", encoding="utf-8")
@@ -889,8 +1129,8 @@ class HmsTauDEM:
                 "command": [],
                 "stdout_log": str(stdout_path),
                 "stderr_log": str(stderr_path),
-                "outputs": {name: str(Path(path)) for name, path in (expected_outputs or {}).items()},
-                "missing_outputs": list((expected_outputs or {}).keys()),
+                "outputs": {name: str(path) for name, path in resolved_outputs.items()},
+                "missing_outputs": list(resolved_outputs.keys()),
                 "error": error_message,
                 **engine_fields,
             }
@@ -976,6 +1216,7 @@ class HmsTauDEM:
         """Run one prepared TauDEM command and return its machine-readable step result."""
         started_at = datetime.now(timezone.utc)
         runtime_env = HmsTauDEM._runtime_env(search_paths=search_paths, env=env)
+        output_paths = HmsTauDEM._resolve_output_paths(expected_outputs, run_root)
 
         try:
             process = subprocess.run(
@@ -1008,8 +1249,8 @@ class HmsTauDEM:
                 "command": command,
                 "stdout_log": str(stdout_path),
                 "stderr_log": str(stderr_path),
-                "outputs": {name: str(Path(path)) for name, path in (expected_outputs or {}).items()},
-                "missing_outputs": list((expected_outputs or {}).keys()),
+                "outputs": {name: str(path) for name, path in output_paths.items()},
+                "missing_outputs": list(output_paths.keys()),
                 "error": f"Timed out after {timeout} seconds.",
                 **engine_fields,
             }
@@ -1028,14 +1269,13 @@ class HmsTauDEM:
                 "command": command,
                 "stdout_log": str(stdout_path),
                 "stderr_log": str(stderr_path),
-                "outputs": {name: str(Path(path)) for name, path in (expected_outputs or {}).items()},
-                "missing_outputs": list((expected_outputs or {}).keys()),
+                "outputs": {name: str(path) for name, path in output_paths.items()},
+                "missing_outputs": list(output_paths.keys()),
                 "error": str(exc),
                 **engine_fields,
             }
 
         finished_at = datetime.now(timezone.utc)
-        output_paths = {name: Path(path) for name, path in (expected_outputs or {}).items()}
         missing_outputs = [name for name, path in output_paths.items() if not path.exists()]
         status = "completed" if exit_code == 0 and not missing_outputs else "failed"
         error = None
@@ -1206,6 +1446,7 @@ class HmsTauDEM:
         )
 
     @staticmethod
+    @log_call
     def dinfflowdir(
         fel_path: Union[str, Path],
         ang_path: Union[str, Path],
@@ -1225,6 +1466,7 @@ class HmsTauDEM:
         )
 
     @staticmethod
+    @log_call
     def dinfdistdown(
         ang_path: Union[str, Path],
         fel_path: Union[str, Path],
@@ -1252,8 +1494,21 @@ class HmsTauDEM:
             dist_method: ``"h"`` (TauDEM's default, horizontal), ``"v"``
                 (vertical), ``"p"`` (Pythagoras) or ``"s"`` (surface).
             weight_path: Optional weight grid (``-wg``).
-            edge_contamination: ``False`` passes ``-nc``.
+            edge_contamination: ``False`` passes ``-nc`` (must be a bool).
         """
+        if not isinstance(stat_method, str) or stat_method not in HmsTauDEM.DINFDISTDOWN_STAT_METHODS:
+            raise ValueError(
+                f"stat_method={stat_method!r} is not supported; use one of {', '.join(HmsTauDEM.DINFDISTDOWN_STAT_METHODS)}"
+            )
+        if not isinstance(dist_method, str) or dist_method not in HmsTauDEM.DINFDISTDOWN_DIST_METHODS:
+            raise ValueError(
+                f"dist_method={dist_method!r} is not supported; use one of {', '.join(HmsTauDEM.DINFDISTDOWN_DIST_METHODS)}"
+            )
+        if not isinstance(edge_contamination, bool):
+            raise TypeError(f"edge_contamination must be bool, not {type(edge_contamination).__name__}")
+        if weight_path is not None and not str(weight_path).strip():
+            raise ValueError("weight_path must be a non-empty path or None")
+
         args: List[Union[str, Path]] = [
             "-ang", ang_path,
             "-fel", fel_path,
@@ -1355,13 +1610,19 @@ class HmsTauDEM:
         required_tools = list(HmsTauDEM.STANDARD_STEP_ORDER)
         if include_gridnet:
             required_tools.append("gridnet")
+        preflight_options: Dict[str, Tuple[Union[str, Path], ...]] = {
+            **HmsTauDEM._STANDARD_STEP_OPTIONS,
+            "pitremove": ("-z", dem_path),
+        }
         environment = HmsTauDEM.validate_environment(
             required_tools=required_tools,
             search_paths=search_paths,
             mpi_processes=mpi_processes,
             engine=engine,
             taudem_fast_path=taudem_fast_path,
-            tool_options=HmsTauDEM._STANDARD_STEP_OPTIONS,
+            tool_options=preflight_options,
+            working_dir=run_root,
+            env=env,
         )
 
         step_results: List[Dict[str, Any]] = []
