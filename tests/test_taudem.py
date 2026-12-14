@@ -939,9 +939,11 @@ def test_input_guard_pam_xml_precision_and_gdal_georef_sources(tmp_path):
     ):
         aux.write_text(override_xml, encoding="utf-8")
         assert "dem.tif.aux.xml" in HmsTauDEM.taudem_fast_input_incompatibility(tif)
-    # GDAL_GEOREF_SOURCES=INTERNAL or GDAL_PAM_ENABLED=NO suppresses PAM override for internal-tag GeoTIFFs.
+    # GDAL_GEOREF_SOURCES=INTERNAL or exact GDAL_PAM_ENABLED=NO suppresses PAM override,
+    # whereas padded " NO " does NOT disable PAM in GDAL CPLTestBool and must still trigger fallback.
     assert HmsTauDEM.taudem_fast_input_incompatibility(tif, env={"GDAL_GEOREF_SOURCES": "INTERNAL"}) is None
     assert HmsTauDEM.taudem_fast_input_incompatibility(tif, env={"GDAL_PAM_ENABLED": "NO"}) is None
+    assert "dem.tif.aux.xml" in HmsTauDEM.taudem_fast_input_incompatibility(tif, env={"GDAL_PAM_ENABLED": " NO "})
     aux.unlink()
 
     # Empty GDAL_GEOREF_SOURCES="" or leading-space " INTERNAL,WORLDFILE" disables INTERNAL in GDAL -> fallback.
@@ -999,6 +1001,21 @@ def test_input_guard_pam_xml_precision_and_gdal_georef_sources(tmp_path):
     )
     assert pam_fallback["status"] == "completed", pam_fallback["error"]
     assert pam_fallback["engine"] == "taudem"
+
+    # GDAL_GEOREF_SOURCES=INTERNAL,PAM on a PackBits TIFF WITH valid internal tags must fail before C++ launch.
+    packbits_tif = tmp_path / "packbits_pam.tif"
+    packbits_tif.write_bytes(_geotiff_bytes(compression=32773, georeferenced=True))
+    (tmp_path / "packbits_pam.tif.aux.xml").write_text(
+        "<PAMDataset><GeoTransform>400000, 12, 0, 1700000, 0, -12</GeoTransform></PAMDataset>",
+        encoding="utf-8",
+    )
+    pb_res = HmsTauDEM.dinfflowdir(
+        packbits_tif, run_root / "ang_pb.tif", run_root / "slp_pb.tif",
+        run_root=run_root, search_paths=[tools_dir], taudem_fast_path=fast,
+        env={"GDAL_GEOREF_SOURCES": "INTERNAL,PAM"},
+    )
+    assert pb_res["status"] == "failed" and pb_res["exit_code"] is None
+    assert "INTERNAL ahead of PAM" in (pb_res["error"] or "")
 
 
 def test_input_guard_rejects_malformed_tiff_and_bigtiff_headers(tmp_path):

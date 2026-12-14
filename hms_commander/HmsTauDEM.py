@@ -462,11 +462,14 @@ class HmsTauDEM:
         return values
 
     @staticmethod
-    def _inspect_tiff_georef(path: Path) -> Optional[str]:
+    def _inspect_tiff_georef(path: Path, *, check_taudem_fast: bool = True) -> Optional[str]:
         """Inspect a TIFF/BigTIFF header, first IFD, compression and GeoTIFF transform tags.
 
-        Returns ``None`` when the TIFF header, compression and embedded GeoTIFF
-        georeferencing are valid for taudem-fast, or a short incompatibility reason.
+        When ``check_taudem_fast`` is ``True`` (the default), validates both
+        taudem-fast compatibility (supported compression and complete next-IFD
+        pointer) and embedded GeoTIFF transform tags. When ``False``, checks
+        only whether the TIFF carries an embedded internal GeoTIFF transform
+        that GDAL can read.
         """
         with open(path, "rb") as handle:
             file_size = os.fstat(handle.fileno()).st_size
@@ -500,14 +503,16 @@ class HmsTauDEM:
             count = struct.unpack(order + count_fmt, raw_count)[0]
             if count > HmsTauDEM._TIFF_MAX_IFD_ENTRIES:
                 return f"TIFF IFD has {count} entries (exceeds {HmsTauDEM._TIFF_MAX_IFD_ENTRIES}-entry guard)"
-            if offset + count_fmt_size + count * entry_size + next_ifd_size > file_size:
+            required_tail = next_ifd_size if check_taudem_fast else 0
+            if offset + count_fmt_size + count * entry_size + required_tail > file_size:
                 return "truncated TIFF IFD"
             entries = handle.read(count * entry_size)
             if len(entries) != count * entry_size:
                 return "truncated TIFF IFD"
-            next_ifd = handle.read(next_ifd_size)
-            if len(next_ifd) != next_ifd_size:
-                return "truncated TIFF IFD"
+            if check_taudem_fast:
+                next_ifd = handle.read(next_ifd_size)
+                if len(next_ifd) != next_ifd_size:
+                    return "truncated TIFF IFD"
 
             seen_relevant: Dict[int, Tuple[int, int, bytes]] = {}
             relevant_tags = {259, 33550, 33922, 34264}
@@ -523,15 +528,16 @@ class HmsTauDEM:
                         return f"duplicate TIFF tag {tag}"
                     seen_relevant[tag] = (field_type, value_count, value_bytes)
 
-            if 259 in seen_relevant:
-                comp_type, comp_count, comp_bytes = seen_relevant[259]
-                if comp_type != 3 or comp_count != 1:
-                    return "malformed TIFF Compression tag"
-                compression = struct.unpack(order + "H", comp_bytes[:2])[0]
-            else:
-                compression = 1
-            if compression not in HmsTauDEM.TAUDEM_FAST_COMPRESSIONS:
-                return f"TIFF compression {compression} is not none, LZW or Deflate"
+            if check_taudem_fast:
+                if 259 in seen_relevant:
+                    comp_type, comp_count, comp_bytes = seen_relevant[259]
+                    if comp_type != 3 or comp_count != 1:
+                        return "malformed TIFF Compression tag"
+                    compression = struct.unpack(order + "H", comp_bytes[:2])[0]
+                else:
+                    compression = 1
+                if compression not in HmsTauDEM.TAUDEM_FAST_COMPRESSIONS:
+                    return f"TIFF compression {compression} is not none, LZW or Deflate"
 
             has_valid_transform = False
             if 34264 in seen_relevant:
@@ -596,7 +602,8 @@ class HmsTauDEM:
         """Return False when ``GDAL_PAM_ENABLED`` explicitly disables PAM sidecars."""
         has_pam, raw_pam = HmsTauDEM._lookup_env(merged_env, "GDAL_PAM_ENABLED")
         if has_pam and raw_pam is not None:
-            if raw_pam.strip().upper() in {"NO", "FALSE", "0", "OFF"}:
+            # GDAL's CPLTestBool matches exact tokens without trimming surrounding whitespace.
+            if raw_pam.upper() in {"NO", "FALSE", "0", "OFF"}:
                 return False
         return True
 
@@ -677,7 +684,7 @@ class HmsTauDEM:
                         )
                     if env_was_set and not pam_before:
                         try:
-                            has_internal = HmsTauDEM._inspect_tiff_georef(path) is None
+                            has_internal = HmsTauDEM._inspect_tiff_georef(path, check_taudem_fast=False) is None
                         except OSError:
                             has_internal = False
                         if has_internal:
