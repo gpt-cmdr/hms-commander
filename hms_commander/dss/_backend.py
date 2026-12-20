@@ -47,6 +47,9 @@ logger = logging.getLogger("hms_commander.dss")
 
 #: Import name of the native engine (distribution ``ras-commander-fast-dss``).
 ENGINE_MODULE = "ras_commander_fast_dss"
+#: Engine versions hms-commander supports, as the install messages state them. Keep it
+#: equal to the ``dss`` extra in pyproject.toml (tests/test_dss_extra_marker.py).
+ENGINE_REQUIREMENT = "ras-commander-fast-dss>=0.1.2,<0.4"
 #: Environment variable that overrides ``HmsDss.backend`` when set.
 ENV_VAR = "HMS_COMMANDER_DSS_BACKEND"
 #: Allowed backend names.
@@ -249,7 +252,7 @@ NATIVE_WRITES_GATE_MESSAGE = (
     "The installed ras-commander-fast-dss does not provide the native DSS writers "
     "(create, write_timeseries, write_paired_data and write_grid with DSS6 support). "
     "hms-commander does not fall back to Java. Upgrade the engine "
-    "('pip install -U \"ras-commander-fast-dss>=0.1.2,<0.2\"'; check "
+    f"('pip install -U \"{ENGINE_REQUIREMENT}\"'; check "
     "HmsDss.get_capabilities().attrs['native_writes_available']), or use "
     "HmsDss.backend = 'java'."
 )
@@ -270,7 +273,7 @@ NATIVE_GRIDDED_GATE_MESSAGE = (
     "A warped grid write (target_crs='SHG') needs the gridded importer of "
     "ras-commander-fast-dss, and the installed engine does not advertise the "
     "'gridded_import' feature. HEC Monolith has no equivalent route, so there is no "
-    "Java fallback. Upgrade the engine ('pip install -U \"ras-commander-fast-dss>=0.1.2,<0.2\"'), or leave "
+    f"Java fallback. Upgrade the engine ('pip install -U \"{ENGINE_REQUIREMENT}\"'), or leave "
     "target_crs unset to write the WGS 84 grid."
 )
 
@@ -299,7 +302,7 @@ def require_native_feature(name: str, what: str):
         raise DssCapabilityError(
             f"The installed ras-commander-fast-dss does not provide {what} "
             f"(feature {name!r} is not in its FEATURES). Upgrade the engine "
-            "('pip install -U \"ras-commander-fast-dss>=0.1.2,<0.2\"')."
+            f"('pip install -U \"{ENGINE_REQUIREMENT}\"')."
         )
     return dc
 
@@ -312,7 +315,7 @@ def require_engine_function(name: str, feature: Optional[str] = None):
     if not callable(function):
         raise DssCapabilityError(
             f"The installed ras-commander-fast-dss has no {name}. Upgrade the engine "
-            "('pip install -U \"ras-commander-fast-dss>=0.1.2,<0.2\"')."
+            f"('pip install -U \"{ENGINE_REQUIREMENT}\"')."
         )
     return function
 
@@ -324,7 +327,7 @@ NATIVE_LOCATION_WRITE_FEATURE = "write_location"
 #: Engine FEATURES flag for the writers' ``sync=`` option.
 NATIVE_SYNC_FEATURE = "write_sync_policy"
 #: Engine FEATURES flag for the named ``sync=`` modes ``"end"``, ``"step"`` and
-#: ``"none"`` (ras-commander-fast-dss 0.1.2).
+#: ``"none"`` (ras-commander-fast-dss 0.1.2 and later).
 NATIVE_SYNC_MODES_FEATURE = "write_sync_modes"
 
 #: The ``sync=`` value a public writer was called with. ``None`` means the caller

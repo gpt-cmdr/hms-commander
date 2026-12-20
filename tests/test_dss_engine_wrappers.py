@@ -1,4 +1,4 @@
-"""Wrappers over ras-commander-fast-dss (0.1.1 and 0.1.2): ``HmsDss.repair``, the all-curve
+"""Wrappers over ras-commander-fast-dss (0.1.2 to 0.3.x): ``HmsDss.repair``, the all-curve
 paired-data read, profile and location methods, the ``HmsDssGrid`` engine tools, and
 ``sync=`` on the writers.
 
@@ -102,9 +102,48 @@ def test_write_timeseries_passes_sync_unchanged_and_stores_the_data(
     np.testing.assert_array_equal(df["value"].to_numpy(), np.arange(24.0))
 
 
+@pytest.mark.parametrize("version", [6, 7])
+@pytest.mark.parametrize("e_part, times, may_refuse", [
+    ("MON", ["2021-01-31 00:00", "2021-02-28 00:00", "2021-03-31 00:00"], True),
+    ("MON", ["2021-01-30 00:00", "2021-02-28 00:00", "2021-03-30 00:00"], True),
+    ("MON", ["2021-02-01 00:00", "2021-03-01 00:00", "2021-04-01 00:00"], False),
+    ("YEAR", ["2019-03-03 00:00", "2020-03-03 00:00", "2021-03-03 00:00"], True),
+    ("YEAR", ["2019-01-01 00:00", "2020-01-01 00:00", "2021-01-01 00:00"], False),
+])
+def test_calendar_series_read_back_at_their_times_or_are_refused(
+    tmp_path, version, e_part, times, may_refuse
+):
+    """Engines differ in which calendar series they refuse (0.1.3 changed the rule). On
+    every supported engine an accepted series reads back unmoved, and a refused one
+    raises ValueError and leaves no file."""
+    interval = {("MON", 6): "1MON", ("MON", 7): "1Month",
+                ("YEAR", 6): "1YEAR", ("YEAR", 7): "1Year"}[e_part, version]
+    path = f"/A/B/FLOW//{interval}/F/"
+    target = tmp_path / "calendar.dss"
+    index = pd.DatetimeIndex(times)
+    try:
+        HmsDss.write_timeseries(target, path, index, [1.0, 2.0, 3.0], dss_version=version)
+    except ValueError:
+        assert may_refuse
+        assert list(tmp_path.iterdir()) == []
+        return
+    df = HmsDss.read_timeseries(target, path)
+    assert list(df.index) == list(index)
+    np.testing.assert_array_equal(df["value"].to_numpy(), [1.0, 2.0, 3.0])
+
+
+def test_rewriting_a_shorter_series_keeps_the_stored_tail(tmp_path):
+    """hms-commander states no ``mode=``, so every engine merges into the stored series."""
+    target = tmp_path / "merge.dss"
+    HmsDss.write_timeseries(target, TS_PATH, TIMES, np.arange(24.0))
+    HmsDss.write_timeseries(target, TS_PATH, TIMES[:6], np.full(6, 99.0))
+    values = HmsDss.read_timeseries(target, TS_PATH)["value"].to_numpy()
+    np.testing.assert_array_equal(values, np.r_[np.full(6, 99.0), np.arange(6.0, 24.0)])
+
+
 def test_sync_is_the_engines_value_not_a_bool_this_wrapper_checks(tmp_path, monkeypatch):
     """A value the wrapper does not know reaches the engine as given; the engine
-    refuses it (0.1.1 with TypeError, 0.1.2 with ValueError naming the modes)."""
+    refuses it (0.1.1 with TypeError, later engines with ValueError naming the modes)."""
     target = tmp_path / "a.dss"
     HmsDss.write_timeseries(target, TS_PATH, TIMES, np.arange(24.0))
     seen = []
@@ -319,8 +358,9 @@ def test_read_paired_data_all_errors(tmp_path):
     HmsDss.write_timeseries(target, TS_PATH, TIMES, np.arange(24.0))
     with pytest.raises(dc.DssPathnameNotFoundError):
         HmsDss.read_paired_data_all(target, PD_PATH)
-    with pytest.raises(dc.DssUnsupportedRecordError):
+    with pytest.raises(dc.DssUnsupportedRecordError) as wrong_kind:
         HmsDss.read_paired_data_all(target, TS_PATH)
+    assert isinstance(wrong_kind.value, RuntimeError)  # on every engine; a ValueError from 0.1.3
 
 
 # ---------------------------------------------------------------------------

@@ -71,8 +71,8 @@ def main(argv=None):
         import ras_commander_fast_dss  # noqa: F401  (the wheel must import, not just exist)
         print(f"ras-commander-fast-dss {engine} imports")
         from packaging.version import Version
-        if not Version("0.1.2") <= Version(engine) < Version("0.2"):
-            problems.append(f"engine {engine} is outside >=0.1.2,<0.2")
+        if not Version("0.1.2") <= Version(engine) < Version("0.4"):
+            problems.append(f"engine {engine} is outside >=0.1.2,<0.4")
     except (PackageNotFoundError, ImportError) as exc:
         problems.append(f"the native engine does not import: {exc!r}")
 

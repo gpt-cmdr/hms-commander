@@ -2095,7 +2095,7 @@ class DssCore:
                 ras-commander-fast-dss unchanged. ``None`` (default) states nothing,
                 so the installed engine's own default applies; that default is the
                 engine's and can change between its releases. ras-commander-fast-dss
-                0.1.2 takes ``"end"`` (its default; ``True`` means the same: one
+                0.1.2 to 0.3.0 take ``"end"`` (the default; ``True`` means the same: one
                 flush at the end of the write call), ``"step"`` (a flush at every
                 flush point, the 0.1.1 meaning of ``True``) and ``"none"``
                 (``False`` means the same: no flush). No value is a power-loss

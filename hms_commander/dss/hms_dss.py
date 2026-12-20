@@ -1243,8 +1243,8 @@ class HmsDss:
             dest: New file to create. It must not exist; nothing is replaced.
             sync: Flush policy, passed to the engine unchanged; ``None`` (default)
                 leaves the installed engine's own default. In ras-commander-fast-dss
-                0.1.2 the new file is built under a temporary name and flushed once
-                before it is verified and published (``"end"``, the default, and
+                0.1.2 and later the new file is built under a temporary name and flushed
+                once before it is verified and published (``"end"``, the default, and
                 ``"step"``); ``"none"`` does not flush it.
 
         Returns:
@@ -1255,6 +1255,10 @@ class HmsDss:
         Raises:
             FileNotFoundError: If ``src`` does not exist
             FileExistsError: If ``dest`` already exists
+            OSError: The engine cannot give the new file its name safely, for example
+                on a file system without hard links. ``dest`` is not created. From
+                engine 0.1.3 this is ``DssPublishError``, whose ``kept_path`` names the
+                verified copy.
             ImportError: If ras-commander-fast-dss is not installed
             DssCapabilityError: If the installed engine has no ``repair``
 
@@ -1316,7 +1320,7 @@ class HmsDss:
             ValueError: No record for ``pathname`` (the engine's
                 ``DssPathnameNotFoundError``)
             RuntimeError: The record is not paired data (the engine's
-                ``DssUnsupportedRecordError``)
+                ``DssUnsupportedRecordError``, also a ``ValueError`` from 0.1.3)
 
         Example:
             >>> pd_all = HmsDss.read_paired_data_all("tables.dss", "//DAM/ELEV-STOR-AREA///TABLE/")

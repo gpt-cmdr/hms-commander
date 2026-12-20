@@ -35,9 +35,9 @@ pip install hms-commander[dss]
 Additional packages:
 - ras-commander (provides DSS functionality)
 - pyjnius (Java bridge for DSS)
-- ras-commander-fast-dss 0.1.2 or later (optional native DSS engine, on CPython with
-  published wheels: Windows x86_64 and Linux x86_64/aarch64. macOS has no wheels and can
-  build it from source. See [Native DSS Backend](../user_guide/dss_native_backend.md).
+- ras-commander-fast-dss 0.1.2 or later, below 0.4 (optional native DSS engine, on CPython
+  with published wheels: Windows x86_64, Linux x86_64/aarch64, and macOS arm64/x86_64 from
+  0.3.0. See [Native DSS Backend](../user_guide/dss_native_backend.md).
   Java stays the default.)
 
 ### Terrain Preprocessing (TauDEM)
