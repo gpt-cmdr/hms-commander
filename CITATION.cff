@@ -12,8 +12,8 @@ authors:
     family-names: Katzenmeyer
     affiliation: CLB Engineering Corporation
     orcid: "https://orcid.org/0009-0009-3288-8204"
-version: "0.6.1"
-date-released: "2026-12-03"
+version: "0.7.0"
+date-released: "2026-12-19"
 license: MIT
 repository-code: "https://github.com/gpt-cmdr/hms-commander"
 url: "https://gpt-cmdr.github.io/hms-commander/"

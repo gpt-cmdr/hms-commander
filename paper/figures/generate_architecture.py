@@ -117,7 +117,7 @@ def build_figure():
     band_h = (top - bottom - band_gap * (len(LAYERS) - 1)) / len(LAYERS)
 
     title = ax.text(FIG_W / 2, FIG_H - 0.32,
-                    "hms-commander architecture (version 0.6.1)",
+                    "hms-commander architecture (version 0.7.0)",
                     ha="center", va="center", fontsize=TITLE_SIZE + 2, weight="bold")
     texts.append(title)
 
