@@ -31,9 +31,8 @@ the engineering record. It inventories a project into pandas tables
 [@mckinney2010], reads and edits basin, meteorologic, control, gage, and run
 files through static methods, generates design-storm hyetographs, executes
 HEC-HMS headlessly through its Jython scripting interface, and returns
-hydrographs and peak-flow summaries from HEC-DSS output. Version 0.6.1 (plus
-post-0.6.1 verification updates on `main` ahead of the next release, noted
-below) requires Python 3.11.5 or later. Every automated change can still be opened
+hydrographs and peak-flow summaries from HEC-DSS output. Version 0.7.0
+requires Python 3.11.5 or later. Every automated change can still be opened
 and reviewed in the HEC-HMS desktop interface. Model selection, parameter
 suitability, and interpretation remain the responsibility of a qualified
 practitioner.
@@ -118,12 +117,12 @@ imports.
 
 # Quality control, testing, and reproducibility
 
-The repository contains 47 pytest modules with 825 test functions (expanding to
-1,417 parametrized test cases when all optional extras are installed, of which
-1,291 run offline; optional-dependency modules skip automatically when extras
+The repository contains 48 pytest modules with 855 test functions (expanding to
+1,475 parametrized test cases when all optional extras are installed, of which
+1,349 run offline; optional-dependency modules skip automatically when extras
 such as native DSS or geospatial packages are absent). Markers separate offline
 cases from opt-in tiers that need HEC-HMS, Java, or network access. The
-`Tests` workflow (`.github/workflows/tests.yml`, added on `main` post-0.6.1) runs the offline cases on
+`Tests` workflow (`.github/workflows/tests.yml`) runs the offline cases on
 Ubuntu and Windows with Python 3.11 and 3.12, and the test configuration
 refuses every network connection in that mode. The `Atlas14Storm`,
 `FrequencyStorm`, and `ScsTypeStorm` generators are checked against
@@ -134,8 +133,7 @@ that semantic rewrites within those core files are detected and classified. A fu
 consistent with the code: every class and method it names must exist in the
 package.
 
-Recent post-0.6.1 verification work on `main` (slated for the next release)
-illustrates the approach. `HmsBasinBuilder.compute_safe_muskingum_steps` now uses exact rational
+Recent verification work, included in version 0.7.0, illustrates the approach. `HmsBasinBuilder.compute_safe_muskingum_steps` now uses exact rational
 arithmetic to choose a Muskingum sub-reach count in the HEC-HMS range of 1 to
 100 for which all three routing coefficients are non-negative [@cunge1969]; a
 previously fixed count of five could route a rising inflow to a negative
