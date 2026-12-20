@@ -40,6 +40,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workflow that runs the offline test suite on Ubuntu and Windows with Python 3.11
   and 3.12.
 
+### Changed
+
+- **The `dss` extra (and so `all`) accepts `ras-commander-fast-dss` 0.2 and 0.3.** The range
+  is now `>=0.1.2,<0.4` (was `>=0.1.2,<0.2`) on CPython for Windows AMD64 and Linux
+  x86_64/aarch64. The DSS tests pass on 0.1.2 and 0.3.0. Java stays the default backend.
+  - **macOS:** the extra now installs the engine on CPython for macOS arm64 and x86_64, with
+    the range `>=0.3.0,<0.4`. 0.1.2 and 0.2.0 have no macOS wheels, so the separate floor
+    keeps pip from building an older source distribution. The hms-commander tests have not
+    been run on macOS.
+  - A new install gets 0.3.0. Compared with 0.1.2, native writes of weekly to yearly series
+    are refused with `ValueError` when HEC-DSS would read a value back at another time; DSS6
+    weekly to yearly series with a time offset read at HEC's times; a native read of a record
+    of another kind raises an error that is also a `ValueError`, as on Java; and creating a
+    file on a file system without hard links (FAT, exFAT) raises `OSError`. See "Differences
+    between engine versions" in `docs/user_guide/dss_native_backend.md`.
+
 ### Removed
 
 - **Breaking:** `HmsArf.compute_kcda_cdas` and `build_kcda_arf_table` no longer return

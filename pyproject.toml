@@ -67,11 +67,13 @@ gis = [
 dss = [
     "ras-commander>=0.83.0",
     "pyjnius",
-    # Optional native DSS engine (HMS_COMMANDER_DSS_BACKEND=native/shadow). The marker
-    # matches the published abi3 wheels (no macOS wheels; macOS can build the engine from
-    # its sdist separately), so pip never builds the Rust sdist; the Java backend stays the
-    # default and works without it.
-    'ras-commander-fast-dss>=0.1.2,<0.2; platform_python_implementation == "CPython" and ((platform_system == "Windows" and platform_machine == "AMD64") or (platform_system == "Linux" and (platform_machine == "x86_64" or platform_machine == "aarch64")))',
+    # Optional native DSS engine (HMS_COMMANDER_DSS_BACKEND=native/shadow). The markers
+    # match the published abi3 wheels, so pip does not build the Rust sdist; the Java
+    # backend stays the default and works without it. macOS has its own floor: 0.1.2 and
+    # 0.2.0 have no macOS wheels, so a lower floor there could select a release that pip
+    # must build from source.
+    'ras-commander-fast-dss>=0.1.2,<0.4; platform_python_implementation == "CPython" and ((platform_system == "Windows" and platform_machine == "AMD64") or (platform_system == "Linux" and (platform_machine == "x86_64" or platform_machine == "aarch64")))',
+    'ras-commander-fast-dss>=0.3.0,<0.4; platform_python_implementation == "CPython" and platform_system == "Darwin" and (platform_machine == "arm64" or platform_machine == "x86_64")',
 ]
 aorc = [
     "xarray>=2023.1.0",
