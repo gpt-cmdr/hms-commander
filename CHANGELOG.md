@@ -53,8 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     are refused with `ValueError` when HEC-DSS would read a value back at another time; DSS6
     weekly to yearly series with a time offset read at HEC's times; a native read of a record
     of another kind raises an error that is also a `ValueError`, as on Java; and creating a
-    file on a file system without hard links (FAT, exFAT) raises `OSError`. See "Differences
-    between engine versions" in `docs/user_guide/dss_native_backend.md`.
+    file on a file system with neither hard links nor an atomic no-replace rename (such as
+    FAT or exFAT) raises `OSError`. See "Differences between engine versions" in `docs/user_guide/dss_native_backend.md`.
 
 ### Removed
 
