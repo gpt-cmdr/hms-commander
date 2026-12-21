@@ -1,6 +1,6 @@
 ---
 name: taudem-fast
-description: "Install and run taudem-fast, the Rust port of TauDEM (pitremove, d8flowdir, aread8, threshold, streamnet, dinfflowdir, areadinf, plus fused pipeline/delineate), correctly: C++ flag mapping, MPI rank emulation, memory modes, receipts, and what it refuses. Use for any terrain conditioning, flow routing, stream network or catchment delineation task that would otherwise call C++ TauDEM."
+description: "Install and run taudem-fast, the Rust port of TauDEM (pitremove, d8flowdir, aread8, threshold, streamnet, dinfflowdir, areadinf, dinfdistdown/HAND, plus fused pipeline/delineate), correctly: C++ flag mapping, MPI rank emulation, memory modes, receipts, and what it refuses. Use for any terrain conditioning, flow routing, stream network or catchment delineation task that would otherwise call C++ TauDEM."
 shared_corpus: true
 harness_scope: shared
 source_owner: gpt-cmdr
@@ -22,7 +22,8 @@ equivalence with the [taudem-fast-validation](../taudem-fast-validation/SKILL.md
 ## 1. Decide whether taudem-fast applies
 
 - **Ported:** `pitremove`, `d8flowdir`, `aread8`, `threshold`, `streamnet`,
-  `dinfflowdir`, `areadinf`. **Added:** `pipeline` (fused raster stages),
+  `dinfflowdir`, `areadinf`, `dinfdistdown` (in memory or tiled; `-m ave v`
+  is HAND). **Added:** `pipeline` (fused raster stages),
   `delineate` (DEM to COG rasters, GeoParquet streams/catchments/outlets and
   QA JSON), `polygonize`, `edge-qa`.
 - **Refused (use C++ TauDEM):** `aread8 -o` and `-wg`, `areadinf -o`,
@@ -32,7 +33,11 @@ equivalence with the [taudem-fast-validation](../taudem-fast-validation/SKILL.md
   exits with an error naming the option; never strip the option to make a
   command run.
 - Inputs and outputs are GeoTIFF (first band). C++ TauDEM's other GDAL
-  formats (VRT, IMG, ESRI grid, SAGA) are not read or written.
+  formats (VRT, IMG, ESRI grid, SAGA) are not read or written. The
+  geotransform may also come from `.aux.xml` or a world file (`.tfw`,
+  `.tifw`, `.wld`) beside the input, in GDAL's order. taudem-fast 0.1.2 and
+  earlier ignore those files and exit 0 with 1 x 1 cells; with them, write
+  the georeferencing into the GeoTIFF first (`gdal_translate in.tif out.tif`).
 
 ## 2. Get the executable
 
@@ -70,7 +75,28 @@ mpiexec -n 8 StreamNet -fel ... -p ... -ad8 ... -src ... -ord ... -tree ... -coo
   `--emulate-ranks N` (standalone `streamnet` defaults to 1; `delineate`
   defaults to 8). Every other tool's output is independent of rank and
   thread counts.
-- **Threads:** `RAYON_NUM_THREADS` limits workers. Results do not depend on it.
+- **Threads:** `RAYON_NUM_THREADS` limits workers. On the five benchmarked
+  public DEMs (`1.64 M–608.1 M` cells), outputs were verified cross-thread
+  exact across `1–8` threads for the fused `pipeline` and standalone
+  `pitremove`/`d8flowdir`/`aread8` (and across the four smaller DEMs up to
+  `83.2 M` cells for `threshold`, `streamnet`, `dinfflowdir`, and `areadinf`);
+  retain project-specific validation via
+  [taudem-fast-validation](../taudem-fast-validation/SKILL.md) on other inputs.
+  For the fused D8 `pipeline`, peak working set stayed flat across `1–8`
+  threads and `72%–77%` below 4-rank C++ TauDEM 5.3.7 (including the partial
+  C++ run on 608 M Lake Maurepas; standalone `pitremove` steps up once from
+  `1T` to `2T` when tile-parallel Priority-Flood activates — e.g.,
+  `0.161 → 0.240 GiB` on Muncie — and C++ D-infinity memory was not measured).
+  On 8+ core hosts, `RAYON_NUM_THREADS=6` is typically the best single-job
+  balance of speed and efficiency (`88%–91%` of 8-thread fused-pipeline speed
+  at `65%–83%` efficiency on `36 M–608 M` DEMs). As practical guidance
+  (concurrent multi-terrain batches were not directly benchmarked, and only
+  one benchmarked DEM was under `5 M` cells — `1.64 M` Logan, at `41%`
+  efficiency at `4T` vs `77%–95%` on `36 M–608 M` terrains),
+  `RAYON_NUM_THREADS=4` is typically preferred for concurrent batches or
+  `< 5 M`-cell DEMs. Treat these settings as typical, not universal (depends
+  on DEM size, flat fraction, host cores, and concurrency; see the
+  [2026-12-04 thread-scaling report](https://github.com/gpt-cmdr/TauDEM-fast/blob/main/bench/results/2026-12-04-thread-scaling.md)).
 - Output conventions match TauDEM: fel Float32 nodata `-3e38`, p and src
   Int16 nodata `-32768`, sd8 and ad8 Float32 nodata `-1`, D8 direction 1 =
   east, counterclockwise. Outputs are tiled Deflate GeoTIFF (BigTIFF when
@@ -98,7 +124,10 @@ mpiexec -n 8 StreamNet -fel ... -p ... -ad8 ... -src ... -ord ... -tree ... -coo
     unit and refuse others with `CRS_OR_UNITS_UNVERIFIED`. The raster tools
     accept geographic DEMs (TauDEM's latitude-dependent cell lengths), so a
     geographic DEM can run through `pipeline`/`streamnet` but must be
-    reprojected for `delineate`.
+    reprojected for `delineate`. On a geographic CRS `areadinf`,
+    `pipeline --dinf` and `streamnet` warn that TauDEM's areas are distorted.
+    After 0.1.2, `--geodesic-area` gives true WGS84 areas instead; do not use
+    it when C++ equivalence is required.
 
 ## 5. Size the run
 
@@ -106,6 +135,8 @@ mpiexec -n 8 StreamNet -fel ... -p ... -ad8 ... -src ... -ord ... -tree ... -coo
   `auto` (default) goes tiled when the in-memory estimate exceeds the budget.
   In memory the pipeline peaks at about 9 to 12 bytes per cell (ELC, 1.14
   billion cells: 12.5 GiB); tiled runs stay within `--max-memory`.
+- `dinfdistdown` in memory needs 26 to 42 bytes per cell (by `-m`) plus
+  48 MiB; over the budget `auto` runs it tiled, with bit-identical output.
 - `delineate --mode tiled` may raise its budget for the stream and catchment
   stages up to `--max-memory-hard` (default twice the cap). Set both equal for
   a fixed budget; a raise is warned on stderr and recorded as
@@ -113,6 +144,10 @@ mpiexec -n 8 StreamNet -fel ... -p ... -ad8 ... -src ... -ord ... -tree ... -coo
 - Tiled and in-memory runs give the same products. `aread8 --exact-area`
   (tiled only) deliberately differs from TauDEM above 2^24 cells; do not use
   it when C++ equivalence is required.
+- After 0.1.2, `aread8` and `areadinf` stop with an error when the input
+  directions contain a cycle, instead of writing nodata there as C++ does, and
+  so does `dinfdistdown` for a cycle that no stream cell breaks. Fix the
+  direction raster; C++ TauDEM would only hide the problem.
 - Put `--scratch-dir` on a fast local disk, never a cloud-synced folder.
 
 ## 6. Keep evidence
