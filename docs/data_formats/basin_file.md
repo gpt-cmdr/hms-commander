@@ -68,11 +68,10 @@ Subbasin: Sub1
      Area: 245.5
      Downstream: Junc1
 
-     Loss: SCS Curve Number
-          Curve Number: 75.0
-          Percent Impervious: 5.0
-          Initial Abstraction: 0.2
-     End:
+     LossRate: SCS
+     Curve Number: 75.0
+     Initial Abstraction: 0.67
+     Percent Impervious Area: 5.0
 
      Transform: SCS Unit Hydrograph
           Lag Time: 120.0
@@ -229,17 +228,16 @@ Loss methods compute infiltration and surface retention.
 Most common loss method in the United States:
 
 ```
-Loss: SCS Curve Number
-     Curve Number: 75.0
-     Percent Impervious: 5.0
-     Initial Abstraction: 0.2
-End:
+LossRate: SCS
+Curve Number: 75.0
+Initial Abstraction: 0.67
+Percent Impervious Area: 5.0
 ```
 
 **Parameters**:
 - **Curve Number**: 0-100, represents runoff potential (higher = more runoff)
-- **Percent Impervious**: 0-100%, impervious area percentage
-- **Initial Abstraction**: Ratio (typically 0.2) or absolute value
+- **Initial Abstraction**: Rainfall depth before runoff starts, in inches or millimeters to match the basin's unit system. It is not the ratio `Ia/S`. If the line is left out, HEC-HMS uses `0.2 * S`, where `S = 1000/CN - 10` inches (`25400/CN - 254` mm). `HmsUtils.calculate_ia_from_cn()` returns this depth in inches.
+- **Percent Impervious Area**: 0-100%, impervious area percentage
 
 ### Deficit and Constant
 
@@ -356,11 +354,10 @@ Subbasin: ResidentialArea
      Area: 145.8
      Downstream: DowntownJunction
 
-     Loss: SCS Curve Number
-          Curve Number: 72.0
-          Percent Impervious: 15.0
-          Initial Abstraction: 0.2
-     End:
+     LossRate: SCS
+     Curve Number: 72.0
+     Initial Abstraction: 0.78
+     Percent Impervious Area: 15.0
 
      Transform: SCS Unit Hydrograph
           Lag Time: 95.0
@@ -389,11 +386,10 @@ Subbasin: CommercialArea
      Area: 78.3
      Downstream: DowntownJunction
 
-     Loss: SCS Curve Number
-          Curve Number: 88.0
-          Percent Impervious: 65.0
-          Initial Abstraction: 0.2
-     End:
+     LossRate: SCS
+     Curve Number: 88.0
+     Initial Abstraction: 0.27
+     Percent Impervious Area: 65.0
 
      Transform: SCS Unit Hydrograph
           Lag Time: 45.0
