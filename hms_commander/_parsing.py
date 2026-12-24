@@ -224,6 +224,13 @@ class HmsFileParser:
         return section_name, params
 
     @staticmethod
+    def basin_parameter_key(attrs: Dict[str, str], key: str) -> str:
+        """Resolve a mapped parameter to its spelling in this basin model block."""
+        if key == 'Constant Rate' and 'Constant Loss Rate' in attrs:
+            return 'Constant Loss Rate'
+        return key
+
+    @staticmethod
     def update_parameter(
         content: str,
         param_name: str,
@@ -250,14 +257,14 @@ class HmsFileParser:
             >>> if changed:
             ...     print("Parameter updated successfully")
         """
-        pattern = rf'^(\s*{re.escape(param_name)}:\s*)(.+)$'
+        # Keep an empty field from consuming the next line. Match the value
+        # by position even if the same text appears in an earlier description.
+        pattern = rf'^[ \t]*{re.escape(param_name)}[ \t]*:[ \t]*([^\r\n]*)'
         match = re.search(pattern, content, re.MULTILINE)
 
         if match:
-            old_line = match.group(0)
-            new_line = f"{match.group(1)}{new_value}"
-            new_content = content.replace(old_line, new_line, 1)
-            return new_content, True
+            start, end = match.span(1)
+            return content[:start] + str(new_value) + content[end:], True
 
         return content, False
 

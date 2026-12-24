@@ -85,3 +85,12 @@ class TestErrorHandling:
     def test_missing_gage_pathname(self, gage_path):
         with pytest.raises(ValueError):
             HmsGage.get_dss_pathname("NONEXISTENT_GAGE", gage_path)
+
+
+def test_fill_blank_dss_pathname(tmp_path):
+    path = tmp_path / "rain.gage"
+    HmsGage.create_gage(path, "G", "rain.dss", pathname="")
+    pathname = "/B/G/PRECIP//15MIN/OBS/"
+    assert HmsGage.update_gage(path, "G", pathname=pathname)
+    assert HmsGage.get_dss_pathname("G", path) == pathname
+    assert f"DSS Pathname: {pathname}\nEnd:" in path.read_text()

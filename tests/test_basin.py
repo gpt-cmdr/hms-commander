@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from hms_commander.HmsBasin import HmsBasin
+from hms_commander.HmsExamples import HmsExamples
 from hms_commander.HmsPrj import HmsPrj
 
 
@@ -253,6 +254,107 @@ class TestCsvRoundtrip:
 # ---------------------------------------------------------------------------
 
 class TestSetLossParameters:
+    @pytest.mark.requires_hms
+    @pytest.mark.parametrize("project,filename,name,rate", [
+        ("castro", "Castro_1.basin", "Subbasin-3", 0.14),
+        ("tenk", "Tenk_1.basin", "86", 0.2),
+    ])
+    def test_constant_loss_rate_in_samples(self, tmp_path, project, filename, name, rate):
+        if "4.13" not in HmsExamples.detect_installed_versions():
+            pytest.skip("Requires the HEC-HMS 4.13 sample projects")
+        folder = HmsExamples.extract_project(project, version="4.13", output_path=tmp_path)
+        basin = folder / filename
+        before = basin.read_text(encoding="utf-8")
+        assert HmsBasin.get_loss_parameters(basin, name)["constant_rate"] == rate
+        assert HmsBasin.set_loss_parameters(str(basin), name, constant_rate=0.25) is True
+        assert basin.read_text(encoding="utf-8") == before.replace(
+            f"Constant Loss Rate: {rate}", "Constant Loss Rate: 0.25", 1
+        )
+        assert HmsBasin.get_loss_parameters(basin, name)["constant_rate"] == 0.25
+        rows = HmsPrj().initialize(folder).subbasin_df
+        selected = rows[(rows["name"] == name) & (rows["source_file"] == str(basin))]
+        assert selected["constant_rate"].item() == 0.25
+
+    @pytest.fixture
+    def rate_basin(self, tmp_basin):
+        # Change only the loss sections of two subbasins in the A100 sample.
+        from hms_commander._parsing import HmsFileParser
+
+        text = HmsFileParser.read_file(tmp_basin)
+        for name, rate in (("A100A", "Constant Loss Rate: 0.2"),
+                           ("A100B", "Constant Rate: 0.0400")):
+            match, _, body, _ = HmsFileParser.find_block(text, "Subbasin", name)
+            start = body.index("     LossRate:")
+            end = body.index("     Transform:", start)
+            loss = f"     LossRate: Initial+Constant\n     Initial Loss: 0.1\n     {rate}\n\n"
+            text = HmsFileParser.replace_block(text, match, body[:start] + loss + body[end:])
+        HmsFileParser.write_file(tmp_basin, text)
+        return tmp_basin
+
+    def test_rate_key_per_subbasin(self, rate_basin):
+        basin = rate_basin
+        before = basin.read_bytes()
+        assert HmsBasin.set_loss_parameters(basin, "A100B", constant_rate=0.04) is True
+        assert basin.read_bytes() == before
+        assert HmsBasin.set_loss_parameters(basin, "A100A", constant_rate=0.3) is True
+        assert HmsBasin.set_loss_parameters(basin, "A100B", constant_rate=0) is True
+        assert HmsBasin.get_loss_parameters(basin, "A100B")["constant_rate"] == 0
+        rates = HmsBasin.get_all_loss_parameters(basin)[["name", "constant_rate"]]
+        rates = rates.dropna(subset=["constant_rate"])
+        assert rates.set_index("name")["constant_rate"].to_dict() == {"A100A": 0.3, "A100B": 0}
+        rates["constant_rate"] = [0.25, 0.05]
+        result = HmsBasin.set_all_loss_parameters(basin, rates, create_backup=False)
+        assert result["parameters_changed"] == result["elements_modified"] == 2
+        assert not result["warnings"]
+        after = basin.read_bytes()
+        assert after == before.replace(b"Constant Loss Rate: 0.2", b"Constant Loss Rate: 0.25").replace(
+            b"Constant Rate: 0.0400", b"Constant Rate: 0.05"
+        )
+        assert HmsBasin.get_loss_parameters(basin, "A100A")["constant_rate"] == 0.25
+        again = HmsBasin.set_all_loss_parameters(basin, rates, create_backup=False)
+        assert again["parameters_changed"] == 0
+        assert not again["warnings"]
+        assert basin.read_bytes() == after
+
+    @pytest.mark.parametrize("rate_lines", [
+        "",
+        "     Constant Loss Rate:\n",
+        "     Constant Rate: 0.1\n     Constant Loss Rate: 0.2\n",
+        "     Constant Loss Rate: 0.1\n     Constant Loss Rate: 0.2\n",
+    ])
+    def test_unusable_rate_skips_bulk_and_rejects_single_edit(self, rate_basin, rate_lines):
+        basin = rate_basin
+        text = basin.read_text(encoding="utf-8")
+        basin.write_text(text.replace("     Constant Loss Rate: 0.2\n", rate_lines), encoding="utf-8")
+        before = basin.read_bytes()
+        with pytest.raises(ValueError, match="A100A"):
+            HmsBasin.set_loss_parameters(basin, "A100A", constant_rate=0.25)
+        assert basin.read_bytes() == before
+        rates = pd.DataFrame([{"name": "A100A", "constant_rate": 0.25}])
+        result = HmsBasin.set_all_loss_parameters(basin, rates, create_backup=False)
+        assert result["parameters_changed"] == result["elements_modified"] == 0
+        assert result["warnings"]
+        assert basin.read_bytes() == before
+
+    @pytest.mark.parametrize("rate", [float("inf"), float("-inf"), "inf"])
+    def test_bulk_skips_nonfinite_rate(self, rate_basin, rate):
+        before = rate_basin.read_bytes()
+        rates = pd.DataFrame([{"name": "A100A", "constant_rate": rate}])
+        result = HmsBasin.set_all_loss_parameters(rate_basin, rates, create_backup=False)
+        assert result["parameters_changed"] == result["elements_modified"] == 0
+        assert any("finite" in warning for warning in result["warnings"])
+        assert rate_basin.read_bytes() == before
+
+    @pytest.mark.parametrize("updates", [
+        {"constant_rate": 0.25},
+        {"percent_impervious": 50, "curve_number": 80},
+    ])
+    def test_missing_loss_parameter_leaves_file_unchanged(self, tmp_basin, updates):
+        before = tmp_basin.read_bytes()
+        with pytest.raises(ValueError, match="A100A"):
+            HmsBasin.set_loss_parameters(tmp_basin, "A100A", **updates)
+        assert tmp_basin.read_bytes() == before
+
     def test_modify_and_readback(self, tmp_basin):
         HmsBasin.set_loss_parameters(
             tmp_basin, "A100A", percent_impervious=50.0

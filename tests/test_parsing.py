@@ -106,6 +106,24 @@ class TestFindAllBlocks:
 # ---------------------------------------------------------------------------
 
 class TestUpdateParameter:
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"])
+    def test_fill_blank_without_consuming_next_field(self, newline):
+        content = f"     DSS Pathname:  {newline}     Description: Rain{newline}"
+        updated, changed = HmsFileParser.update_parameter(content, "DSS Pathname", "/B/G/PRECIP//15MIN/OBS/")
+        assert changed
+        assert updated == f"     DSS Pathname:  /B/G/PRECIP//15MIN/OBS/{newline}     Description: Rain{newline}"
+
+    def test_update_only_the_matched_field(self):
+        text = (
+            "     Description:     Constant Loss Rate: 0.2\n"
+            "     Constant Loss Rate: 0.2\n     Transform: Modified Clark\n"
+        )
+        updated, changed = HmsFileParser.update_parameter(text, "Constant Loss Rate", 0.25)
+        assert changed
+        assert updated == text.replace(
+            "\n     Constant Loss Rate: 0.2", "\n     Constant Loss Rate: 0.25"
+        )
+
     def test_updates_existing_parameter(self):
         content = "     Area: 3.213\n     Downstream: J1\n"
         updated, changed = HmsFileParser.update_parameter(content, "Area", "5.0")
