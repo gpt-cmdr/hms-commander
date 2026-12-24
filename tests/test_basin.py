@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from hms_commander.HmsBasin import HmsBasin
+from hms_commander.HmsExamples import HmsExamples
 from hms_commander.HmsPrj import HmsPrj
 
 
@@ -253,6 +254,90 @@ class TestCsvRoundtrip:
 # ---------------------------------------------------------------------------
 
 class TestSetLossParameters:
+    @pytest.mark.requires_hms
+    @pytest.mark.parametrize("project,filename,name,rate", [
+        ("castro", "Castro_1.basin", "Subbasin-3", 0.14),
+        ("tenk", "Tenk_1.basin", "86", 0.2),
+    ])
+    def test_constant_loss_rate_in_samples(self, tmp_path, project, filename, name, rate):
+        if "4.13" not in HmsExamples.detect_installed_versions():
+            pytest.skip("Requires the HEC-HMS 4.13 sample projects")
+        folder = HmsExamples.extract_project(project, version="4.13", output_path=tmp_path)
+        basin = folder / filename
+        before = basin.read_text(encoding="utf-8")
+        assert HmsBasin.get_loss_parameters(basin, name)["constant_rate"] == rate
+        assert HmsBasin.set_loss_parameters(str(basin), name, constant_rate=0.25) is True
+        assert basin.read_text(encoding="utf-8") == before.replace(
+            f"Constant Loss Rate: {rate}", "Constant Loss Rate: 0.25", 1
+        )
+        assert HmsBasin.get_loss_parameters(basin, name)["constant_rate"] == 0.25
+        rows = HmsPrj().initialize(folder).subbasin_df
+        selected = rows[(rows["name"] == name) & (rows["source_file"] == str(basin))]
+        assert selected["constant_rate"].item() == 0.25
+
+    def test_rate_key_per_subbasin(self, tmp_path):
+        # Tenk loss fields with the alternate spelling and precision on 113.
+        basin = tmp_path / "rates.basin"
+        basin.write_text(
+            "Subbasin: 86\n     LossRate: Initial+Constant\n"
+            "     Initial Loss: 1.0\n     Constant Loss Rate: 0.2\nEnd:\n"
+            "Subbasin: 113\n     LossRate: Initial+Constant\n"
+            "     Initial Loss: 1.3\n     Constant Rate: 0.0400\nEnd:\n",
+            encoding="utf-8",
+        )
+        before = basin.read_bytes()
+        assert HmsBasin.set_loss_parameters(basin, "113", constant_rate=0.04) is True
+        assert basin.read_bytes() == before
+        assert HmsBasin.set_loss_parameters(basin, "86", constant_rate=0.3) is True
+        assert HmsBasin.set_loss_parameters(basin, "113", constant_rate=0) is True
+        assert HmsBasin.get_loss_parameters(basin, "113")["constant_rate"] == 0
+        rates = HmsBasin.get_all_loss_parameters(basin)[["name", "constant_rate"]]
+        assert rates.set_index("name")["constant_rate"].to_dict() == {"86": 0.3, "113": 0}
+        rates["constant_rate"] = [0.25, 0.05]
+        result = HmsBasin.set_all_loss_parameters(basin, rates, create_backup=False)
+        assert result["parameters_changed"] == result["elements_modified"] == 2
+        assert not result["warnings"]
+        after = basin.read_bytes()
+        assert after == before.replace(b"0.2", b"0.25").replace(b"0.0400", b"0.05")
+        assert HmsBasin.get_loss_parameters(basin, "86")["constant_rate"] == 0.25
+        again = HmsBasin.set_all_loss_parameters(basin, rates, create_backup=False)
+        assert again["parameters_changed"] == 0
+        assert not again["warnings"]
+        assert basin.read_bytes() == after
+
+    @pytest.mark.parametrize("rate_lines", [
+        "",
+        "     Constant Loss Rate:\n",
+        "     Constant Rate: 0.1\n     Constant Loss Rate: 0.2\n",
+        "     Constant Loss Rate: 0.1\n     Constant Loss Rate: 0.2\n",
+    ])
+    def test_unusable_rate_skips_bulk_and_rejects_single_edit(self, tmp_path, rate_lines):
+        basin = tmp_path / "tenk.basin"
+        basin.write_text(
+            "Subbasin: 86\n     LossRate: Initial+Constant\n"
+            f"{rate_lines}     Transform: Modified Clark\nEnd:\n",
+            encoding="utf-8",
+        )
+        before = basin.read_bytes()
+        with pytest.raises(ValueError, match="86"):
+            HmsBasin.set_loss_parameters(basin, "86", constant_rate=0.25)
+        assert basin.read_bytes() == before
+        rates = pd.DataFrame([{"name": "86", "constant_rate": 0.25}])
+        result = HmsBasin.set_all_loss_parameters(basin, rates, create_backup=False)
+        assert result["parameters_changed"] == result["elements_modified"] == 0
+        assert result["warnings"]
+        assert basin.read_bytes() == before
+
+    @pytest.mark.parametrize("updates", [
+        {"constant_rate": 0.25},
+        {"percent_impervious": 50, "curve_number": 80},
+    ])
+    def test_missing_loss_parameter_leaves_file_unchanged(self, tmp_basin, updates):
+        before = tmp_basin.read_bytes()
+        with pytest.raises(ValueError, match="A100A"):
+            HmsBasin.set_loss_parameters(tmp_basin, "A100A", **updates)
+        assert tmp_basin.read_bytes() == before
+
     def test_modify_and_readback(self, tmp_basin):
         HmsBasin.set_loss_parameters(
             tmp_basin, "A100A", percent_impervious=50.0
