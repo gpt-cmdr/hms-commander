@@ -95,6 +95,10 @@ def test_compute_simplex(castro):
     history = HmsOptimization.get_history(
         folder / "results/OPT_Fit.results", folder / "Fit.dss"
     )
+    geometry = HmsOptimization.check_simplex_geometry(
+        folder / "results/OPT_Fit.results", history
+    )
+    assert geometry["rank"] == 2 and geometry["retained_matches"] >= 2
     assert history["record"].nunique() == 3
     assert history.loc[
         (history.record == "objective") & (history.ordinate == 30), "value"

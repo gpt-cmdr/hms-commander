@@ -152,6 +152,7 @@ def compare_precipitation(
         increments exceeding atol. Only complete matches within tolerance
         have eligible=True. The reason column explains each failure. Missing
         or invalid records have n_compared=0 and undefined statistics.
+        both_dry flags two all-zero records.
         The comparison cannot detect missing inputs that HEC-HMS replaced
         with zero during the simulation.
 
@@ -213,6 +214,11 @@ def compare_precipitation(
         no_canopy = _no_canopy(reference_basin_file) & _no_canopy(candidate_basin_file)
 
     reference, candidate = Path(reference_dss_file), Path(candidate_dss_file)
+    if run_name.upper() == candidate_run_name.upper() and (
+        reference.resolve() == candidate.resolve()
+        or (reference.exists() and candidate.exists() and reference.samefile(candidate))
+    ):
+        raise ValueError("Choose distinct DSS files or run names")
     runs = (
         ("reference", reference, _records(reference, run_name)),
         ("candidate", candidate, _records(candidate, candidate_run_name)),
@@ -230,6 +236,7 @@ def compare_precipitation(
             candidate_pathname=None,
             units=None,
             n_compared=0,
+            both_dry=False,
             reference_total=np.nan,
             candidate_total=np.nan,
             max_abs_difference=np.nan,
@@ -262,6 +269,7 @@ def compare_precipitation(
             row.update(
                 units=unit,
                 n_compared=len(left),
+                both_dry=bool(not left.any() and not right.any()),
                 reference_total=left.sum(),
                 candidate_total=right.sum(),
                 max_abs_difference=difference.max(),

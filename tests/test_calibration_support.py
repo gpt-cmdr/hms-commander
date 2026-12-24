@@ -20,7 +20,7 @@ def test_full_grid_preserves_raw_scores_and_negative_nse():
         assert scaled[key] == pytest.approx(value)
     assert scaled.nse_for_ranking == scaled.nse < 0
     assert scaled.eligible_nse and scaled.eligible_peak_timing_error_min
-    assert scaled.peak_covered and scaled.eligible_volume_error_pct
+    assert scaled.window_complete and scaled.eligible_volume_error_pct
     assert scores.loc["perfect", "nse_for_ranking"] == 1
     assert scores.window.tolist() == ["full", "full"]
 
@@ -37,7 +37,7 @@ def test_missing_crest_cannot_earn_a_perfect_score(value):
     assert gap.nse == 1 and gap.n_compared == 2
     assert gap.missing_required == gap.missing_simulated == (grid[1],)
     assert gap.observed_peak_time == grid[1] and not gap.observed_peak_paired
-    assert not gap.peak_covered
+    assert not gap.window_complete
     assert not gap.filter(like="eligible_").any()
     assert np.isnan(gap.nse_for_ranking)
     assert rows.nse_for_ranking.idxmax() == "complete"
@@ -57,7 +57,7 @@ def test_observed_mask_is_fixed_even_with_shared_gaps_and_decimation():
     assert shared.n_expected == 6 and shared.coverage == 0.5
     assert shared.missing_observed == shared.missing_simulated == tuple(grid[1::2])
     assert shared.observed_peak_paired and shared.simulated_peak_paired
-    assert not shared.peak_covered and not shared.eligible_peak_error_pct
+    assert not shared.window_complete and not shared.eligible_peak_error_pct
     assert not shared.eligible_peak_timing_error_min
     assert not shared.eligible_volume_error_pct and np.isnan(shared.volume_error_pct)
     assert shared.nse_for_ranking == rows.loc["all", "nse_for_ranking"] == 1
@@ -125,7 +125,7 @@ def test_constant_obs_keeps_absolute_errors_and_undefined_ratios(level):
     assert not row.eligible_peak_timing_error_min
     assert row.n_zero_observed == row.n_zero_simulated == (3 if level == 0 else 0)
     assert row.eligible_pbias_pct == row.eligible_volume_error_pct == (level > 0)
-    assert row.eligible_peak_error_pct == (level > 0)
+    assert not row.eligible_peak_error_pct
 
 
 def test_rejects_ambiguous_grid_indexes_and_windows():
@@ -192,9 +192,42 @@ def test_castro_second_crest_and_worst_residual(tmp_path, monkeypatch):
     assert np.isnan(gap.nse_for_ranking) and gap.missing_required == (worst,)
     assert gap.observed_peak_paired and gap.simulated_peak_paired
     assert scores.loc[("omitted", "first"), "eligible_peak_error_pct"]
-    assert scores.loc[("current", "second"), "peak_obs"] == 529
+    current = scores.loc["current", "second"]
+    assert current.peak_obs == 529 and current.interior_peaks
+    assert current.simulated_peak_time == pd.Timestamp("1973-01-16 09:25")
     second = scores.loc["omitted", "second"]
     assert second.observed_peak_time == worst and not second.observed_peak_paired
     assert (
         not second.eligible_peak_error_pct and not second.eligible_peak_timing_error_min
     )
+
+
+@pytest.mark.parametrize("values", [[6, 4, 2], [2, 4, 6], [6, 6, 2]])
+def test_boundary_maximum_is_not_a_crest(values):
+    grid = pd.date_range("2020", periods=3, freq="h")
+    row = HmsCalibration.evaluate_candidates(
+        {"limb": pd.Series(values, grid)}, pd.Series([2, 9, 3], grid),
+        expected_index=grid,
+    ).iloc[0]
+    assert row.window_complete and row.eligible_nse and row.eligible_volume_error_pct
+    assert not row.interior_peaks and not row.eligible_peak_error_pct
+    assert not row.eligible_peak_timing_error_min and np.isfinite(row.peak_error_pct)
+
+
+def test_flow_record_metadata():
+    grid = pd.date_range("2020", periods=3, freq="h")
+    obs = pd.Series([1, 3, 1], grid)
+    obs.attrs.update(units="CFS", pathname="//Outlet/FLOW-OBSERVED///RUN:Current/")
+    sim = obs.copy()
+    with pytest.raises(ValueError, match="FLOW pathname"):
+        HmsCalibration.evaluate_candidates({"a": sim}, obs, expected_index=grid)
+    sim.attrs.update(pathname="//Outlet/FLOW///RUN:Current/", units="M3/S")
+    with pytest.raises(ValueError, match="units"):
+        HmsCalibration.evaluate_candidates({"a": sim}, obs, expected_index=grid)
+    sim.attrs.update(units="CFS", type="PER-AVER")
+    with pytest.raises(ValueError, match="instantaneous"):
+        HmsCalibration.evaluate_candidates({"a": sim}, obs, expected_index=grid)
+    sim.attrs["type"] = "INST-VAL"
+    row = HmsCalibration.evaluate_candidates({"a": sim}, obs, expected_index=grid).iloc[0]
+    assert row.simulated_pathname == sim.attrs["pathname"]
+    assert row.observed_units == row.simulated_units == "CFS"

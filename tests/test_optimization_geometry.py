@@ -250,3 +250,47 @@ def test_constant_coordinate_and_wrong_start(tmp_path):
     history.loc[0, "value"] += 1
     with pytest.raises(ValueError, match="initial"):
         HmsOptimization.check_simplex_geometry(xml, history)
+
+
+def test_other_history_with_same_start_and_length(tmp_path):
+    _, other = _trial(tmp_path, [(.25, .25), (1, 0), (0, 1), (.7, .2)])
+    xml, history = _trial(tmp_path, [(.25, .25), (0, 0), (1, 1), (.4, .4)])
+    with pytest.raises(ValueError, match="final XML"):
+        HmsOptimization.check_simplex_geometry(xml, other)
+    tree = ET.parse(xml)
+    simplex = ET.SubElement(tree.find("Search"), "Simplex")
+    for point in ["10,-1", "1010,-0.75", "510,-0.875"]:
+        ET.SubElement(simplex, "Point", value="1").text = point
+    tree.write(xml)
+    assert HmsOptimization.check_simplex_geometry(xml, history)["retained_matches"] == 2
+    with pytest.raises(ValueError, match="retained"):
+        HmsOptimization.check_simplex_geometry(xml, other)
+
+
+def test_float32_resolution_in_narrow_bounds(tmp_path):
+    x = np.array([1., 0., 2., .7, .8, .9])
+    xml, history = _trial(tmp_path, np.column_stack([x / 2, x / 2]))
+    tree = ET.parse(xml)
+    for i, (node, low) in enumerate(zip(tree.findall("OptimizationVariable"), [78, 0])):
+        node.attrib.update(minConstraint=str(low), maxConstraint=str(low + 2))
+        node.find("InitialValue").text = str(low + x[0])
+        node.find("FinalValue").text = str(low + x[-1])
+        history.loc[history.record == f"variable_{i}", "value"] = (low + x).astype("float32")
+    tree.write(xml)
+    result = HmsOptimization.check_simplex_geometry(xml, history)
+    assert result["singular_value_ratio"] > 1e-6 and result["rank"] == 1
+
+
+def test_initial_value_uses_float32_spacing(tmp_path):
+    xml, history = _trial(tmp_path, [(.7, .5), (0, 0), (1, 0)])
+    tree = ET.parse(xml)
+    node = tree.find("OptimizationVariable")
+    node.attrib.update(minConstraint="0.98", maxConstraint="0.99")
+    node.find("InitialValue").text = "0.987"
+    node.find("FinalValue").text = "0.99"
+    tree.write(xml)
+    history.loc[history.record == "variable_0", "value"] = np.array(
+        [.987, .98, .99], dtype="float32"
+    )
+    result = HmsOptimization.check_simplex_geometry(xml, history)
+    assert result["rank"] == 2 and result["n_outside_bounds"] == 0

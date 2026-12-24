@@ -122,7 +122,8 @@ def _normalized_history(root, summary, history):
     if not history["record"].isin([*labels, "objective"]).all():
         raise ValueError("Unexpected evaluation history record")
 
-    columns = []
+    columns, resolution = [], []
+    single_precision = True
     paths = {(summary["objective_pathname"] or "").upper()}
     identities = set()
     for label, node, var in zip(labels, nodes, variables, strict=True):
@@ -157,7 +158,12 @@ def _normalized_history(root, summary, history):
             raise ValueError(f"Missing or nonfinite parameter value for {label}")
         if np.all(y == y[0]):
             raise ValueError(f"Constant parameter history for {label}")
-        if abs(y[0] - var["initial"]) > _SPAN_TOL * (high - low):
+        # Bound the rounding error in each stored coordinate before scaling.
+        saved = y.astype(np.float32)
+        single_precision &= np.array_equal(saved.astype(float), y)
+        error = np.abs(np.spacing(saved).astype(float)) / 2
+        resolution.append(error / (high - low))
+        if abs(y[0] - var["initial"]) > max(error[0], _SPAN_TOL * (high - low)):
             raise ValueError(f"History does not match the initial value for {label}")
         columns.append((y - low) / (high - low))
 
@@ -168,14 +174,36 @@ def _normalized_history(root, summary, history):
         raise ValueError("Saved point count is inconsistent with the evaluation count")
     if not np.isfinite(points).all():
         raise ValueError("Nonfinite normalized parameter values")
-    return points
+    resolution = np.column_stack(resolution)
+    low = np.array([v["minimum"] for v in variables])
+    span = np.array([v["maximum"] for v in variables]) - low
+    retained = [
+        np.array([float(v) for v in node.text.split(",")]) for node in root.findall("Search/Simplex/Point")
+    ]
+    # Some real HMS runs omit one retained vertex from the saved history.
+    targets = retained or [np.array([v["final"] for v in variables])]
+    matches = sum(
+        bool(np.any(np.all(
+            np.abs(points - (target - low) / span) <= np.maximum(_SPAN_TOL, resolution),
+            axis=1,
+        )))
+        for target in targets
+    )
+    if matches <= len(targets) // 2:
+        raise ValueError("History does not match retained or final XML parameter vectors")
+    # A higher-precision table can resolve differences below a float32 step.
+    if not single_precision:
+        resolution.fill(0)
+    return points, resolution, matches if retained else None
 
 
-def _affine_rank(points, rtol):
+def _affine_rank(points, rtol, resolution):
     """Return centered numerical rank and the smallest/largest singular value."""
     offsets = points - points[0]
     singular = np.linalg.svd(offsets - offsets.mean(axis=0), compute_uv=False)
-    rank = int(np.count_nonzero(singular > rtol * singular[0]))
+    # Centering cannot increase the Frobenius bound on storage error.
+    cutoff = max(rtol * singular[0], np.linalg.norm(resolution))
+    rank = int(np.count_nonzero(singular > cutoff))
     ratio = float(singular[-1] / singular[0]) if singular[0] else None
     return rank, ratio
 
@@ -599,12 +627,14 @@ class HmsOptimization:
                 and value columns. Supply each variable's original consecutive
                 ordinates starting at 1. Objective rows are optional and ignored.
                 The first vector must match the XML initial values within 1e-6
-                of each allowed span. Supported histories contain as many points
+                of each allowed span or half a float32 spacing, whichever is
+                larger. A majority of retained XML vectors must match, or the
+                final vector when none are retained. Supported histories contain as many points
                 as reported evaluations or one fewer.
             rank_rtol: Relative rank tolerance between 0 and 1, exclusive.
                 Count singular values of the centered normalized points above
-                this fraction of the largest. The default allows for rounding
-                in single-precision DSS histories.
+                this fraction of the largest and above the single-precision
+                storage error bound for each matrix.
 
         Returns:
             A dictionary with n_variables, n_points, normalized_spans (maximum
@@ -614,7 +644,8 @@ class HmsOptimization:
             (smallest divided by largest) describe all points. The start_ keys
             describe the first n + 1 points. A zero spread gives a ratio of None.
             start_area is the normalized triangle area for two variables and
-            None otherwise. rank_rtol, iterations, evaluations and converged
+            None otherwise. retained_matches counts matching XML vertices
+            or is None for the final-vector fallback. rank_rtol, iterations, evaluations and converged
             record the tolerance and solver metadata.
 
         Raises:
@@ -632,18 +663,20 @@ class HmsOptimization:
             raise ValueError("rank_rtol must be between 0 and 1, exclusive")
         root = ET.parse(Path(results_file)).getroot()
         summary = HmsOptimization._parse_results(root)
-        points = _normalized_history(root, summary, history)
+        points, resolution, matches = _normalized_history(root, summary, history)
         n_points, n_variables = points.shape
         start = points[: n_variables + 1]
-        start_rank, start_ratio = _affine_rank(start, rank_rtol)
-        rank, ratio = _affine_rank(points, rank_rtol)
-        outside = (points < -_SPAN_TOL) | (points > 1 + _SPAN_TOL)
+        start_rank, start_ratio = _affine_rank(start, rank_rtol, resolution[:len(start)])
+        rank, ratio = _affine_rank(points, rank_rtol, resolution)
+        tolerance = np.maximum(_SPAN_TOL, resolution)
+        outside = (points < -tolerance) | (points > 1 + tolerance)
         area = None
         if n_variables == 2:
             area = float(abs(np.linalg.det(start[1:] - start[0])) / 2)
         return {
             "n_variables": n_variables,
             "n_points": n_points,
+            "retained_matches": matches,
             "normalized_spans": np.ptp(points, axis=0).tolist(),
             "n_outside_bounds": int(outside.any(axis=1).sum()),
             "rank_rtol": rank_rtol,

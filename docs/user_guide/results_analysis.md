@@ -186,24 +186,30 @@ totals. Undefined ratios return NaN.
 
 Choose the control grid and crest windows before inspecting the candidate
 scores. Supply instantaneous flow Series with identical units and time zones.
-For example, given observed, original and calibrated Castro outlet flows
-named `observed`, `original` and `calibrated`, check both crests separately.
+Read the original and calibrated Castro runs from separate directories.
 
 ```python
 import pandas as pd
-from hms_commander import HmsCalibration
+from hms_commander import HmsCalibration, HmsDss
 
+def outlet(folder, kind):
+    path = f"//OUTLET/{kind}/16JAN1973/5MIN/RUN:CURRENT/"
+    return HmsDss.read_timeseries(f"{folder}/Current.dss", path)["value"]
+
+observed = outlet("original", "FLOW-OBSERVED")
+original = outlet("original", "FLOW")
+calibrated = outlet("calibrated", "FLOW")
 grid = pd.date_range("1973-01-16 03:00", periods=120, freq="5min")
 scores = HmsCalibration.evaluate_candidates(
     {"original": original, "calibrated": calibrated},
     observed,
     expected_index=grid,
     event_windows={
-        "first": ("1973-01-16 06:00", "1973-01-16 08:30"),
-        "second": ("1973-01-16 09:00", "1973-01-16 10:30"),
+        "first": ("1973-01-16 06:30", "1973-01-16 08:00"),
+        "second": ("1973-01-16 09:10", "1973-01-16 10:00"),
     },
 )
-print(scores[["candidate", "window", "nse_for_ranking", "peak_covered"]])
+print(scores[["candidate", "window", "nse_for_ranking", "window_complete", "interior_peaks"]])
 ```
 
 Inspect the `full` row and each event. Raw NSE uses available pairs.
@@ -211,8 +217,10 @@ A missing prediction at a valid observation disqualifies that window from
 NSE ranking. Missing observations shared by the candidates can still
 leave an eligible NSE. Inspect `missing_observed` and coverage before
 accepting the observation record. Peak and volume comparisons need
-complete windows. Equal maxima can make timing ambiguous even when the
-window is complete.
+complete windows. Peak scores require both maxima to be positive and
+strictly above both endpoints. A rising or receding limb can otherwise
+look like a crest. Peak timing also requires unique maxima. Verify units
+and flow roles yourself when the Series lack DSS metadata.
 
 ## Check rainfall before comparing calibration and validation periods
 
@@ -230,9 +238,11 @@ rain = HmsCalibration.compare_precipitation(
     reference_basin_file="short/Castro_1.basin",
     candidate_basin_file="full/Castro_1.basin",
 )
-print(rain.loc[~rain["eligible"], ["reason", "first_difference"]])
+print(rain[["element", "reference_total", "candidate_total", "both_dry",
+            "eligible", "reason", "first_difference"]])
 ```
 
+Two dry records can agree without testing storm behavior. Check `both_dry`.
 The tolerance is absolute per increment in the reported depth units.
 For rainfall-only simulations with no canopy, supplying both basin files
 allows the check to use canopy excess when direct precipitation is absent.
@@ -305,9 +315,15 @@ geometry = HmsOptimization.check_simplex_geometry(
     folder / "results" / "OPT_Fit.results", history
 )
 print(geometry["converged"], geometry["start_rank"], geometry["rank"])
+print(geometry["singular_value_ratio"], geometry["start_area"],
+      geometry["retained_matches"])
 ```
 
-Use the XML and DSS history from the same trial. Each parameter is scaled
+Use the XML and DSS history from the same trial. Some HMS histories omit a
+retained vertex. The check requires a majority of retained vertices to match
+or checks the final vector if the XML has no vertices. A match cannot prove
+file provenance. For single-precision histories the rank calculation accounts
+for the rounding error relative to each bound span. Each parameter is scaled
 by its bound span. For two free parameters, three collinear starting points
 give zero triangle area. If the entire history also has rank one, the
 saved vectors explored only a line even if HMS reported convergence.

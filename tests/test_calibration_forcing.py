@@ -263,3 +263,15 @@ def test_castro_shortened_run_changes_rainfall(tmp_path, version, monkeypatch):
         copy, full / "Current.dss", "Current", **options
     )
     assert same.eligible.all() and (same.max_abs_difference == 0).all()
+
+
+def test_dry_matches_and_self_comparison(records):
+    for catalog in records.values():
+        catalog[PATH]["value"] = 0.0
+    row = _compare().iloc[0]
+    assert row.eligible and row.both_dry
+    with pytest.raises(ValueError, match="distinct DSS"):
+        HmsCalibration.compare_precipitation(
+            "short.dss", "./short.dss", "current", candidate_run_name="CURRENT",
+            element_names=["Subbasin-1"], expected_index=GRID, atol=0,
+        )

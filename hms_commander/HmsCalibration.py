@@ -54,6 +54,17 @@ def _on_grid(flow, grid):
     return aligned.where(DssCore._valid_value_mask(aligned)), extra
 
 
+def _flow_metadata(series, expected):
+    units = str(series.attrs.get("units") or "").strip().upper()
+    kind = str(series.attrs.get("type") or "").strip().upper()
+    path = series.attrs.get("pathname")
+    if kind and kind != "INST-VAL":
+        raise ValueError("Expected instantaneous flow (INST-VAL)")
+    if path and parse_pathname(path)["C"].upper() != expected:
+        raise ValueError(f"Expected {expected} pathname")
+    return units, path
+
+
 def _candidate_scores(sim, obs, extra_simulated, extra_observed):
     grid = obs.index
     missing_obs, missing_sim = obs.isna(), sim.isna()
@@ -86,10 +97,16 @@ def _candidate_scores(sim, obs, extra_simulated, extra_observed):
         and not extra_observed
     )
     complete = stats["n_compared"] == len(grid)
+    # A boundary maximum may be a limb of a crest outside this window.
+    interior = complete and all(
+        flow.max() > max(0, flow.iloc[0], flow.iloc[-1]) for flow in (obs, sim)
+    )
     for metric in _FIT_METRICS + _EVENT_METRICS:
         eligible = supported and np.isfinite(stats[metric])
         if metric in _EVENT_METRICS:
             eligible = eligible and complete
+        if metric in ("peak_error_pct", "peak_timing_error_min"):
+            eligible = eligible and interior
         if metric == "peak_timing_error_min":
             # A flat or tied maximum has no unique peak time.
             eligible = (
@@ -115,7 +132,8 @@ def _candidate_scores(sim, obs, extra_simulated, extra_observed):
         n_zero_simulated=(sim == 0).sum(),
         observed_peak_time=obs.idxmax() if stats["n_observed"] else pd.NaT,
         simulated_peak_time=sim.idxmax() if stats["n_simulated"] else pd.NaT,
-        peak_covered=complete,
+        window_complete=complete,
+        interior_peaks=bool(interior),
         nse_for_ranking=stats["nse"] if stats["eligible_nse"] else np.nan,
         **stats,
     )
@@ -285,7 +303,10 @@ class HmsCalibration:
             Each fit metric must be finite and cover every valid observation
             in its window. Ineligible NSE values are NaN in ``nse_for_ranking``.
             Peak and volume errors also require complete grid coverage
-            (``peak_covered``). Timing requires unique positive maxima.
+            (``window_complete``). Both peaks must be positive and
+            interior for peak metrics. Timing also requires unique maxima.
+            Reported units and pathnames come from optional Series metadata.
+            Conflicting units, DSS types or flow roles raise ValueError.
 
             ``missing_observed`` and ``missing_simulated`` list absent timestamps,
             nonfinite values and HEC-DSS missing values on the expected grid.
@@ -337,8 +358,15 @@ class HmsCalibration:
 
         obs, extra_obs = _on_grid(observed, expected_index)
         rows = []
+        obs_units, obs_path = _flow_metadata(observed, "FLOW-OBSERVED")
+        known_units = {obs_units} if obs_units else set()
         for candidate, series in candidates.items():
             sim, extra_sim = _on_grid(series, expected_index)
+            units, path = _flow_metadata(series, "FLOW")
+            if units:
+                known_units.add(units)
+            if len(known_units) > 1:
+                raise ValueError("Incompatible flow units across hydrographs")
             for window, period in windows.items():
                 scores = _candidate_scores(
                     sim.loc[period],
@@ -346,7 +374,11 @@ class HmsCalibration:
                     tuple(extra_sim.loc[period]),
                     tuple(extra_obs.loc[period]),
                 )
-                rows.append(dict(candidate=candidate, window=window, **scores))
+                rows.append(dict(
+                    candidate=candidate, window=window, observed_units=obs_units,
+                    simulated_units=units, observed_pathname=obs_path,
+                    simulated_pathname=path, **scores,
+                ))
         return pd.DataFrame(rows)
 
     @staticmethod
