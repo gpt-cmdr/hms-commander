@@ -1272,6 +1272,8 @@ JythonHms.SaveAllProjectComponents()
                 Path("C:/Program Files/HEC/HEC-HMS"),
                 Path("C:/Program Files (x86)/HEC/HEC-HMS"),
             ])
+            if os.environ.get("LOCALAPPDATA"):
+                bases.append(Path(os.environ["LOCALAPPDATA"]) / "Programs/HEC/HEC-HMS")
             if os.environ.get("HEC_HMS_HOME"):
                 bases.append(Path(os.environ["HEC_HMS_HOME"]))
         if search_paths:

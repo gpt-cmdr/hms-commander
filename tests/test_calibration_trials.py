@@ -3,7 +3,7 @@ import math
 import pandas as pd
 import pytest
 
-from hms_commander import HmsCalibration, HmsExamples, HmsOptimization
+from hms_commander import HmsCalibration, HmsExamples, HmsJython, HmsOptimization
 
 
 def test_pairing():
@@ -21,24 +21,30 @@ def test_pairing():
         HmsCalibration.fit_statistics(sim[:1], obs[1:])
 
 
-@pytest.fixture
-def castro(tmp_path):
-    if "4.13" not in HmsExamples.list_versions():
-        pytest.skip("Requires HEC-HMS 4.13")
-    home = HmsExamples.get_install_path("4.13")
+@pytest.fixture(params=["4.13", "4.14"])
+def castro(tmp_path, request):
+    version = request.param
+    if version not in HmsExamples.list_versions():
+        pytest.skip(f"Requires HEC-HMS {version}")
+    home = HmsExamples.get_install_path(version)
     if not (home / "samples.zip").is_file():
-        pytest.skip("Requires HEC-HMS 4.13 samples")
+        pytest.skip(f"Requires HEC-HMS {version} samples")
     return home, HmsExamples.extract_project(
-        "castro", version="4.13", output_path=tmp_path
+        "castro", version=version, output_path=tmp_path
     )
 
 
 @pytest.mark.requires_java
+@pytest.mark.requires_hms
 def test_castro_flow(castro):
-    _, folder = castro
+    home, folder = castro
     basin = folder / "Castro_1.basin"
     dss = folder / "Current.dss"
     assert HmsCalibration.get_observed_gages(basin) == {"Outlet": "Out"}
+    dss.rename(folder / "shipped.dss")
+    script = HmsJython.generate_compute_script(folder, "Current", save_project=False)
+    ok, out, err = HmsJython.execute_script(script, home)
+    assert ok and dss.is_file(), (out, err)
     row = HmsCalibration.evaluate_run(basin, dss, "Current").iloc[0]
     subset = HmsCalibration.evaluate_run(basin, dss, "Current", end="1973-01-16 03:30")
     assert subset.iloc[0].n_compared == 7
@@ -63,7 +69,11 @@ def test_compute_simplex(castro):
     HmsOptimization.create_trial(
         *args, params, gmt_offset_ms=-28800000, max_iterations=30
     )
+    other = "4.13" if home.name == "4.14" else "4.14"
+    with pytest.raises(ValueError, match="versions must match"):
+        HmsOptimization.compute_trial(project, "Fit", folder / other)
     result = HmsOptimization.compute_trial(project, "Fit", home)
+    assert result["reported_objective"] == pytest.approx(222.59, abs=0.01)
     assert result["evaluations"] > 0
     assert len(result["variables"]) == 2
     assert result["best_retained"]["objective"] > 0
@@ -102,4 +112,34 @@ def test_retained_point_is_distinct_from_reported_result(tmp_path):
         )
     )
     with pytest.raises(ValueError, match="recognize"):
+        HmsOptimization.read_results(path)
+
+
+def test_414_objective_target(tmp_path):
+    path = tmp_path / "OPT_Fit.results"
+    path.write_text("""
+    <OptimizationResults status="Final">
+      <AnalysisName>Fit</AnalysisName>
+      <Objective goal="Minimize"/>
+      <Search type="Simplex" numberIterations="30" numberEvaluations="62" converged="false">
+        <Simplex><Point value="54.98">0.21, 0.04</Point></Simplex>
+        <ObjectiveTarget><FinalValue>222.59</FinalValue></ObjectiveTarget>
+      </Search>
+      <OptimizationVariable displayString="Constant Rate">
+        <ElementName>A</ElementName><InitialValue>0.14</InitialValue>
+        <FinalValue>0.21</FinalValue><LastValue>0.21</LastValue>
+      </OptimizationVariable>
+      <OptimizationVariable displayString="Constant Rate">
+        <ElementName>B</ElementName><InitialValue>0.14</InitialValue>
+        <FinalValue>0.04</FinalValue><LastValue>0.04</LastValue>
+      </OptimizationVariable>
+    </OptimizationResults>""")
+    result = HmsOptimization.read_results(path)
+    assert result["reported_objective"] == 222.59
+    assert [v["element"] for v in result["variables"]] == ["A", "B"]
+    assert result["best_retained"]["values"] == [0.21, 0.04]
+    path.write_text(
+        path.read_text().replace("</Search>", "<ObjectiveTarget/></Search>")
+    )
+    with pytest.raises(ValueError, match="single-target"):
         HmsOptimization.read_results(path)

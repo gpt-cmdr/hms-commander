@@ -197,6 +197,8 @@ class HmsExamples:
         versions = {}
         search_paths = list(cls.DEFAULT_INSTALL_PATHS)
 
+        if os.environ.get("LOCALAPPDATA"):
+            search_paths.append(Path(os.environ["LOCALAPPDATA"]) / "Programs/HEC/HEC-HMS")
         if additional_paths:
             search_paths.extend([Path(p) for p in additional_paths])
 

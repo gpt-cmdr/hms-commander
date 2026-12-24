@@ -139,12 +139,15 @@ else:
 ## Compare simulated and observed flows
 
 Use the basin model that produced the run DSS file. The following example
-reads the Castro sample results distributed with HEC-HMS 4.13.
+reads the Castro sample results distributed with HEC-HMS 4.13 or 4.14.
+Set `version` to the installation that will compute the trial. Use a fresh
+sample folder for each version.
 
 ```python
 from hms_commander import HmsCalibration, HmsExamples, HmsOptimization
 
-folder = HmsExamples.extract_project("castro", version="4.13", overwrite=False)
+version = "4.14"  # or "4.13"
+folder = HmsExamples.extract_project("castro", version=version, suffix=version, overwrite=False)
 basin = folder / "Castro_1.basin"
 gages = HmsCalibration.get_observed_gages(basin)
 stats = HmsCalibration.evaluate_run(basin, folder / "Current.dss", "Current")
@@ -182,12 +185,17 @@ HmsOptimization.create_trial(
     gmt_offset_ms=-28800000, max_iterations=30,
 )
 summary = HmsOptimization.compute_trial(
-    project, "Fit", HmsExamples.get_install_path("4.13")
+    project, "Fit", HmsExamples.get_install_path(version)
 )
 print(summary["converged"], summary["variables"], summary["best_retained"])
 ```
 
-Trial creation supports HEC-HMS 4.13, one flow target, peak-weighted RMS
+The project version selects the trial format. HMS 4.13 stores the scoring
+window in the objective function. HMS 4.14 uses a separate objective target.
+Use the matching HMS installation to compute the trial. Windows discovery
+also checks `%LOCALAPPDATA%/Programs/HEC/HEC-HMS/<version>` for portable builds.
+
+Trial creation supports one flow target, peak-weighted RMS
 error and instance-zero variables. Use a new trial name for each search.
 To inspect an existing result, call
 `HmsOptimization.read_results(folder / "results" / "OPT_Fit.results")`.

@@ -1,4 +1,4 @@
-"""Create and compute single-target HEC-HMS 4.13 Simplex trials."""
+"""Create and compute single-target HEC-HMS 4.13 and 4.14 Simplex trials."""
 
 import math
 import re
@@ -81,7 +81,7 @@ class HmsOptimization:
         """Create a peak-weighted RMS error trial for an existing simulation run.
 
         Args:
-            project_file: HEC-HMS 4.13 project file.
+            project_file: HEC-HMS 4.13 and 4.14 project file.
             run_name: Run supplying the basin, meteorology and control window.
             trial_name: New analysis name, distinct from existing outputs.
             element_name: Target with an assigned observed hydrograph.
@@ -107,8 +107,9 @@ class HmsOptimization:
             )
         content = HmsFileParser.read_file(project)
         info = next(iter(HmsFileParser.parse_blocks(content, "(?m)^Project").values()))
-        if info["Version"] != "4.13":
-            raise ValueError("Trial creation supports HEC-HMS 4.13 projects")
+        version = info["Version"]
+        if version not in ("4.13", "4.14"):
+            raise ValueError("Trial creation supports HEC-HMS 4.13 and 4.14 projects")
         runs = HmsFileParser.read_file(project.with_suffix(".run"))
         run_blocks = HmsFileParser.parse_blocks(runs, "(?m)^Run")
         run = run_blocks[run_name]
@@ -123,9 +124,28 @@ class HmsOptimization:
             f"     {key}: {times[key]}"
             for key in ("Start Date", "Start Time", "End Date", "End Time")
         ]
+        # 4.14 stores the scoring window on a separate objective target.
+        target = f"     Target Element Name: {element_name}"
+        objective = [target, "     Objective Type: Flow Error"]
+        scoring_window = window
+        targets = []
+        if version == "4.14":
+            objective = [
+                "     Objective Type: Flow Error",
+                "     Objective Search Type: Single Search",
+            ]
+            scoring_window = []
+            targets = [
+                "Objective Target:",
+                target,
+                "     Target Number: 1",
+                *(f"     Target {line.strip()}" for line in window),
+                "End Objective Target:",
+                "",
+            ]
         lines = [
             f"Optimization Analysis: {name}",
-            "     Version: 4.13",
+            f"     Version: {version}",
             f"     Log File: {name}.log",
             f"     DSS File: {name}.dss",
             f"     Basin Model Name: {run['Basin']}",
@@ -135,8 +155,7 @@ class HmsOptimization:
             f"     Time Interval: {times['Time Interval']}",
             "     Time-Series Output: Save All",
             "     Goal Type: Minimize",
-            f"     Target Element Name: {element_name}",
-            "     Objective Type: Flow Error",
+            *objective,
             "",
             "Search Method: Simplex",
             "     Search Tolerance: 0.0001",
@@ -146,10 +165,11 @@ class HmsOptimization:
             "",
             "Objective Function: Peak-Weighted RMS Error",
             "     Data Transformation: None",
-            *window,
+            *scoring_window,
             "     Percent Missing Allowed:",
             "End Objective Function:",
             "",
+            *targets,
             *_variables(parameters),
             f"End Optimization Analysis: {name}",
             "",
@@ -191,14 +211,19 @@ class HmsOptimization:
         """
         project = Path(project_file).resolve(strict=True)
         runtime = Path(hms_exe_path)
-        if HmsJython._get_hms_version(runtime.parent if runtime.is_file() else runtime)[
-            :2
-        ] != (4, 13):
-            raise ValueError("Use an HEC-HMS 4.13 installation")
+        installed = HmsJython._get_hms_version(
+            runtime.parent if runtime.is_file() else runtime
+        )
+        version = ".".join(map(str, installed[:2]))
+        if version not in ("4.13", "4.14"):
+            raise ValueError("Use an HEC-HMS 4.13 or 4.14 installation")
         name = _name(trial_name)
         definition = project.parent / "optimizer" / f"{name}.optim"
         if not definition.is_file():
             raise FileNotFoundError(definition)
+        header = HmsFileParser.read_file(definition).partition("Search Method:")[0]
+        if HmsFileParser._parse_attribute_block(header).get("Version") != version:
+            raise ValueError("Trial and installed HMS versions must match")
         result = project.parent / "results" / f"OPT_{name}.results"
         if (project.parent / f"{name}.dss").exists():
             raise FileExistsError(project.parent / f"{name}.dss")
@@ -222,7 +247,7 @@ class HmsOptimization:
     @staticmethod
     @log_call
     def read_results(results_file: Union[str, Path]) -> dict:
-        """Read a final HMS 4.13 Simplex results file.
+        """Read a final HMS 4.13 or 4.14 Simplex results file.
 
         Args:
             results_file: Optimization results XML path.
@@ -241,7 +266,19 @@ class HmsOptimization:
         ):
             raise ValueError("Expected final HMS Simplex results")
         variables = []
-        for var in search.findall("OptimizationVariable"):
+        targets = search.findall("ObjectiveTarget")
+        if len(targets) > 1:
+            raise ValueError("Only single-target optimization results are supported")
+        # HMS 4.14 moved the variables to the root and the score into Search.
+        container = root if targets else search
+        reported = (
+            targets[0].findtext("FinalValue")
+            if targets
+            else root.findtext("Objective/FinalValue")
+        )
+        if not reported:
+            raise ValueError("Missing final objective value")
+        for var in container.findall("OptimizationVariable"):
             record = var.findtext("EvaluationValueRecord/DssPathname", "")
             label = var.get("displayString", "")
             if "EVALUATION-Undefined" in record or label.startswith("Could not find"):
@@ -277,7 +314,7 @@ class HmsOptimization:
             "iterations": int(search.attrib["numberIterations"]),
             "evaluations": int(search.attrib["numberEvaluations"]),
             "goal": goal,
-            "reported_objective": float(root.findtext("Objective/FinalValue")),
+            "reported_objective": float(reported),
             "variables": variables,
             "best_retained": choose(points, key=lambda p: p["objective"], default=None),
         }
