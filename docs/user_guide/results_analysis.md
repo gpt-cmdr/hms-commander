@@ -264,19 +264,32 @@ of Castro and Tenk, keeping all four Tenk gages together. Each donor receives
 three searches by direct simulation. The original sample settings may already
 reflect local observations. Treat this as a workflow check on two examples.
 
-For Tifton the same script sets tension capacity to 60%, 70% or 90% of soil
-storage capacity. It selects on January through March and evaluates the
-remaining period from April 1 with continuous model state. Compare the
-selected case with the original 8.5 inches out of 9.0. This temporal split
-cannot establish a general parameter rule. Keep any additional candidates
-or selection criteria fixed before inspecting another evaluation period.
-
 On the 4.13 and 4.14 samples, Castro selected its existing rate of 0.14 in/hr.
 Applying that rate to Tenk reduced mean NSE from 0.864 to 0.453 and reduced
-NSE at all four stations. The reverse transfer reduced Castro NSE from 0.863
-to 0.446. Tifton selected 90% and its April-June NSE increased from 0.773 to
-0.826. Volume error increased from +9.7% to +15.0% and modified KGE decreased
-from 0.836 to 0.822. Both examples write a SHA-256 manifest of their outputs.
+NSE at all four stations. For comparison, Tenk's best common rate on its own
+grid gave 0.679. The first 0.185 of the difference compares the original
+spatially varied rates with the best tested common rate. The remaining
+0.226 compares that common rate with Castro's choice. These comparisons
+use the same Tenk event. Tenk selected the upper grid limit of 0.24 in/hr,
+so the search did not bracket an optimum. Transferring that rate to Castro
+reduced NSE from 0.863 to 0.446.
+
+For Tifton, the script compares the original soil tension capacity (8.5 of
+9.0 inches, or 94.44% of soil storage capacity) with 60%, 70% and 90%.
+It selects by January–March NSE and evaluates from April 1 with continuous
+model state. In `scores.csv`, `is_sample` identifies the unmodified model,
+which has a blank `setting`. The `selected` row retains the original model.
+Its January–March NSE was 0.888 against 0.864 for 90%. Both the sample and
+the selected case therefore scored 0.773 in April–June.
+
+The `grid_only` row reproduces the earlier comparison that excluded the
+sample. Its winner, 90%, was the upper limit of that three-point grid.
+April–June NSE reached 0.826, while volume error rose from +9.7% to +15.0%
+and modified KGE fell from 0.836 to 0.822. The original setting was added
+to selection after inspecting those results. Use a new evaluation period
+to test the revised selection rule independently.
+
+Both examples write a SHA-256 manifest of their outputs.
 
 ## Related Topics
 

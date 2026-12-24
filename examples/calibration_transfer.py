@@ -70,6 +70,8 @@ def compute(root, version, project, value):
     )
     if not ok or not dss.is_file():
         raise RuntimeError((out, err))
+    if not basin.is_file() or not basin.stat().st_size:
+        raise RuntimeError(f"HMS left a missing or empty basin file: {basin}")
     return basin, dss, run, grid
 
 
@@ -103,7 +105,8 @@ def _run_folds(root, version):
         temporal = donor == target
         scores = {}
         cases = {}
-        for setting in FRACTIONS if temporal else RATES:
+        # Evaluate the unmodified sample first so an exact tie retains it.
+        for setting in (None, *FRACTIONS) if temporal else RATES:
             case = compute(root, version, donor, setting)
             cases[setting] = case
             grid = case[-1]
@@ -112,13 +115,17 @@ def _run_folds(root, version):
             scores[setting] = stats.nse.mean()
             rows.append(
                 stats.assign(
-                    project=donor, donor=donor, phase="selection", setting=setting
+                    project=donor, donor=donor, phase="selection", setting=setting,
+                    is_sample=setting is None,
                 )
             )
         chosen = max(scores, key=scores.get)
-        # Freeze the choice before reading target observations for this fold.
-        for phase, value in (("sample", None), ("selected", chosen)):
-            if temporal and value is not None:
+        # Freeze both choices before reading the evaluation window.
+        comparisons = [("sample", None), ("selected", chosen)]
+        if temporal:
+            comparisons.append(("grid_only", max(FRACTIONS, key=scores.get)))
+        for phase, value in comparisons:
+            if temporal:
                 case = cases[value]
             elif value is not None:
                 child = root / f"transfer-from-{donor}"
@@ -130,7 +137,8 @@ def _run_folds(root, version):
             validation = grid[grid >= "1970-04-01"] if temporal else grid
             rows.append(
                 score(case, validation).assign(
-                    project=target, donor=donor, phase=phase, setting=value
+                    project=target, donor=donor, phase=phase, setting=value,
+                    is_sample=value is None,
                 )
             )
         pd.concat(rows, ignore_index=True).to_csv(root / "scores.csv", index=False)
