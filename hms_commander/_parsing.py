@@ -259,7 +259,7 @@ class HmsFileParser:
         """
         # Keep an empty field from consuming the next line. Match the value
         # by position even if the same text appears in an earlier description.
-        pattern = rf'^[ \t]*{re.escape(param_name)}[ \t]*:[ \t]*(\S[^\r\n]*)'
+        pattern = rf'^[ \t]*{re.escape(param_name)}[ \t]*:[ \t]*([^\r\n]*)'
         match = re.search(pattern, content, re.MULTILINE)
 
         if match:

@@ -1693,8 +1693,14 @@ class HmsBasin:
             if len(rates) != 1:
                 raise ValueError("Multiple constant loss rates found")
 
+            if not attrs[param_name].strip():
+                raise ValueError(f"Empty constant loss rate for '{param_name}'")
+
         old_value = HmsFileParser.to_numeric(attrs[param_name])
-        if old_value == HmsFileParser.to_numeric(new_value):
+        numeric = HmsFileParser.to_numeric(new_value)
+        if isinstance(numeric, float) and not isfinite(numeric):
+            raise ValueError(f"Expected a finite value for '{param_name}'")
+        if old_value == numeric:
             return block_content, False
         updated, matched = HmsFileParser.update_parameter(block_content, param_name, new_value)
         if not matched:
