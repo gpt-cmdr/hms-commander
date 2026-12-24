@@ -58,7 +58,7 @@ End:
 
 ### Subbasin
 
-Subbasins represent drainage areas where rainfall-runoff transformation occurs:
+Subbasins represent drainage areas where rainfall-runoff transformation occurs. In this example, `Initial Abstraction` is in inches:
 
 ```
 Subbasin: Sub1
@@ -236,7 +236,7 @@ Percent Impervious Area: 5.0
 
 **Parameters**:
 - **Curve Number**: 0-100, represents runoff potential (higher = more runoff)
-- **Initial Abstraction**: Rainfall depth before runoff starts, in inches or millimeters to match the basin's unit system. It is not the ratio `Ia/S`. If the line is left out, HEC-HMS uses `0.2 * S`, where `S = 1000/CN - 10` inches (`25400/CN - 254` mm). `HmsUtils.calculate_ia_from_cn()` returns this depth in inches.
+- **Initial Abstraction**: Rainfall depth before runoff starts on the pervious part of the subbasin, in inches or millimeters to match the basin's unit system. It is not the ratio `Ia/S`. If the line is left out, HEC-HMS uses `0.2 * S`, where `S = 1000/CN - 10` inches (`25400/CN - 254` mm). `HmsUtils.calculate_ia_from_cn()` returns this depth in inches. The SCS examples on this page use inches.
 - **Percent Impervious Area**: 0-100%, impervious area percentage
 
 ### Deficit and Constant
@@ -339,6 +339,8 @@ End:
 ```
 
 ## Complete Example
+
+The `Initial Abstraction` depths in this example are in inches.
 
 ```
 Basin: UrbanWatershed
