@@ -249,6 +249,18 @@ python examples/calibration_replay.py replay-output
 python examples/calibration_transfer.py transfer-output --version 4.14
 ```
 
+Before the first computation, each example writes `study.json` with the
+experiment settings, DSS backend, source hashes and SHA-256 hashes of the
+HMS JAR, Java executable and sample archive. The example and package can
+come from different checkouts. Each commit field is null when Git metadata
+is unavailable. A commit alone does not identify uncommitted changes.
+
+Check `outcome.json` for `complete` and verify `SHA256SUMS.txt` before using
+the results. A failed study can retain partial tables. An interruption can
+leave the outcome or manifest missing. The examples check the recorded inputs
+again before reporting completion. The record describes the executed design
+and does not establish that evaluation observations were kept blind.
+
 The replay requires 4.13 and 4.14. It varies only the Subbasin-4 lower bound
 (0.04 and 0.01 in/hr). It checks convergence, compares retained parameters and
 nine flow series exactly across versions, and allows 0.001 cfs between each

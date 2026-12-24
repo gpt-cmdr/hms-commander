@@ -1,7 +1,6 @@
 """Run paired Castro searches and replay each retained point in a new sample."""
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 
@@ -15,6 +14,11 @@ from hms_commander import (
     HmsOptimization,
 )
 from hms_commander._parsing import HmsFileParser
+
+if __package__:
+    from ._calibration_study import calibration_study
+else:
+    from _calibration_study import calibration_study
 
 VERSIONS = ("4.13", "4.14")
 
@@ -115,12 +119,19 @@ def run_case(root, version, minimum, cap):
 
 def experiment(output):
     """Change only the lower bound and compare identical versions of each case."""
-    output.mkdir(parents=True, exist_ok=False)
     rows = []
-    try:
-        for minimum in (0.04, 0.01):
+    bounds = (0.04, 0.01)
+    design = {
+        "project": "castro", "run": "Current", "lower_bounds_in_hr": bounds,
+        "maximum_iterations": 500, "purpose": "retained point replay",
+    }
+    with calibration_study(output, __file__, VERSIONS, design):
+        for minimum in bounds:
             cases = [
-                run_case(output / f"{version}-{minimum}", version, minimum, 500)
+                run_case(
+                    output / f"{version}-{minimum}", version, minimum,
+                    design["maximum_iterations"],
+                )
                 for version in VERSIONS
             ]
             rows.extend(row for row, _ in cases)
@@ -129,13 +140,6 @@ def experiment(output):
             for key in ("iterations", "evaluations", "rate3", "rate4", "retained"):
                 if cases[0][0][key] != cases[1][0][key]:
                     raise ValueError(f"Cross-version difference in {key}")
-    finally:
-        paths = sorted(p for p in output.rglob("*") if p.is_file())
-        with (output / "SHA256SUMS.txt").open("w", encoding="utf-8") as stream:
-            for path in paths:
-                stream.write(
-                    f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(output)}\n"
-                )
 
 
 if __name__ == "__main__":

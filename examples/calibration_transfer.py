@@ -1,13 +1,17 @@
 """Compare a fixed parameter grid across catchments and across time on HMS samples."""
 
 import argparse
-import hashlib
 from pathlib import Path
 
 import pandas as pd
 
 from hms_commander import HmsCalibration, HmsExamples, HmsJython
 from hms_commander._parsing import HmsFileParser
+
+if __package__:
+    from ._calibration_study import calibration_study
+else:
+    from _calibration_study import calibration_study
 
 # Project, run, file, expected grid. All rates are in inches per hour.
 PROJECTS = {
@@ -87,21 +91,21 @@ def score(case, grid):
 
 def compare(root, version):
     """Choose parameters using only the donor or development period."""
-    root.mkdir(parents=True, exist_ok=False)
-    try:
-        _run_folds(root, version)
-    finally:
-        files = sorted(p for p in root.rglob("*") if p.is_file())
-        with (root / "SHA256SUMS.txt").open("w", encoding="utf-8") as manifest:
-            for path in files:
-                with path.open("rb") as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                print(digest, path.relative_to(root), sep="  ", file=manifest)
+    design = {
+        "projects": PROJECTS,
+        "transfers": [["castro", "tenk"], ["tenk", "castro"]],
+        "constant_rates_in_hr": RATES,
+        "tifton_candidates": ["sample", *FRACTIONS],
+        "tifton_test_start": "1970-04-01",
+        "selection": "maximum mean station NSE",
+    }
+    with calibration_study(root, __file__, [version], design):
+        _run_folds(root, version, design)
 
 
-def _run_folds(root, version):
+def _run_folds(root, version, design):
     rows = []
-    for donor, target in (("castro", "tenk"), ("tenk", "castro"), ("tifton", "tifton")):
+    for donor, target in [*design["transfers"], ("tifton", "tifton")]:
         temporal = donor == target
         scores = {}
         cases = {}
@@ -110,7 +114,7 @@ def _run_folds(root, version):
             case = compute(root, version, donor, setting)
             cases[setting] = case
             grid = case[-1]
-            development = grid[grid < "1970-04-01"] if temporal else grid
+            development = grid[grid < design["tifton_test_start"]] if temporal else grid
             stats = score(case, development)
             scores[setting] = stats.nse.mean()
             rows.append(
@@ -134,7 +138,7 @@ def _run_folds(root, version):
             else:
                 case = compute(root, version, target, None)
             grid = case[-1]
-            validation = grid[grid >= "1970-04-01"] if temporal else grid
+            validation = grid[grid >= design["tifton_test_start"]] if temporal else grid
             rows.append(
                 score(case, validation).assign(
                     project=target, donor=donor, phase=phase, setting=value,
