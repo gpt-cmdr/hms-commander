@@ -1,4 +1,5 @@
 import math
+import os
 
 import pandas as pd
 import pytest
@@ -22,13 +23,15 @@ def test_pairing():
 
 
 @pytest.fixture(params=["4.13", "4.14"])
-def castro(tmp_path, request):
+def castro(tmp_path, request, monkeypatch):
     version = request.param
     home = HmsExamples.detect_installed_versions().get(version)
     if home is None:
         pytest.skip(f"Requires HEC-HMS {version}")
     if not (home / "samples.zip").is_file():
         pytest.skip(f"Requires HEC-HMS {version} samples")
+    if not os.environ.get("JAVA_HOME") and (home / "jre/bin/server/jvm.dll").is_file():
+        monkeypatch.setenv("JAVA_HOME", str(home / "jre"))
     return home, HmsExamples.extract_project(
         "castro", version=version, output_path=tmp_path
     )
@@ -55,6 +58,7 @@ def test_castro_flow(castro):
         HmsCalibration.evaluate_run(basin, dss, "Cur")
 
 
+@pytest.mark.requires_java
 @pytest.mark.requires_hms
 def test_compute_simplex(castro):
     home, folder = castro
@@ -64,6 +68,12 @@ def test_compute_simplex(castro):
         ("Subbasin-3", "Loss Rate", "Constant Loss Rate", 0.14, 0.05, 0.30),
         ("Subbasin-4", "Loss Rate", "Constant Loss Rate", 0.14, 0.04, 0.40),
     ]
+    with pytest.raises(ValueError, match="method category"):
+        HmsOptimization.create_trial(
+            *args,
+            [("Subbasin-3", "Bogus", "Nope", 0.1, 0, 1), params[1]],
+            gmt_offset_ms=-28800000,
+        )
     with pytest.raises(ValueError, match="two variables"):
         HmsOptimization.create_trial(*args, params[:1], gmt_offset_ms=-28800000)
     HmsOptimization.create_trial(

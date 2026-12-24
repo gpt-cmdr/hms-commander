@@ -48,6 +48,16 @@ def _variables(parameters, basin):
                 raise ValueError(f"Invalid optimization field {text!r}")
         if element not in elements:
             raise ValueError(f"Unknown optimization element {element!r}")
+        methods = {
+            "Loss Rate": "LossRate",
+            "Transform": "Transform",
+            "Baseflow": "Baseflow",
+            "Channel Route": "Route",
+        }
+        if category not in methods or methods[category] not in elements[element]:
+            raise ValueError(f"Unsupported method category {category!r} on {element}")
+        if parameter not in elements[element]:
+            raise ValueError(f"Missing basin parameter {parameter!r} on {element}")
         key = (element.casefold(), category.casefold(), parameter.casefold())
         if key in seen:
             raise ValueError(f"Duplicate variable {element} / {parameter}")
@@ -101,7 +111,9 @@ class HmsOptimization:
             trial_name: New analysis name, distinct from existing outputs.
             element_name: Target with an assigned observed hydrograph.
             parameters: Tuples of element, category, HMS parameter, initial,
-                minimum and maximum. Only instance zero is supported.
+                minimum and maximum. Use existing basin keys for instance zero
+                in Loss Rate, Transform, Baseflow or Channel Route. HMS verifies
+                that the selected method can optimize the requested key.
             gmt_offset_ms: Standard time offset from GMT in milliseconds.
             max_iterations: Simplex iteration limit.
 
@@ -281,6 +293,8 @@ class HmsOptimization:
             reported_objective can describe a different evaluation from final.
             Replay the retained values before ranking trials. near_bound marks
             a retained value within 1% of the allowed range of either bound.
+            Check in_bounds before replay. Both flags are None when the
+            retained point or either bound is unavailable.
         """
         root = ET.parse(results_file).getroot()
         search = root.find("Search")
@@ -344,6 +358,7 @@ class HmsOptimization:
         best = choose(points, key=lambda p: p["objective"], default=None)
         for i, variable in enumerate(variables):
             low, high = variable["minimum"], variable["maximum"]
+            variable["in_bounds"] = None
             variable["near_bound"] = None
             if best and low is not None and high is not None:
                 value = best["values"][i]

@@ -210,7 +210,7 @@ window in the objective function. HMS 4.14 uses a separate objective target.
 Use the matching HMS installation to compute the trial. Windows discovery
 also checks `%LOCALAPPDATA%/Programs/HEC/HEC-HMS/<version>` for portable builds.
 
-Trial creation supports one flow target, peak-weighted RMS
+Trial creation accepts existing basin parameter keys in Loss Rate, Transform, Baseflow or Channel Route. It supports one flow target, peak-weighted RMS
 error and instance-zero variables. Use a new trial name for each search.
 To inspect an existing result, call
 `HmsOptimization.read_results(folder / "results" / "OPT_Fit.results")`.
@@ -221,7 +221,7 @@ evaluation from the variables' `final` values. The trial DSS flow can also
 represent the last evaluation. In Castro tests on both versions, the 30-iteration
 summary was 222.59 while the best retained point scored about 54.98.
 Use `best_retained["values"]` in variable order only after checking convergence
-and constraints. Replay that point in a separate simulation before ranking trials.
+and constraints (each variable must have `in_bounds=True`). Missing bounds or a missing retained point leave both bound flags unset. Replay that point in a separate simulation before ranking trials.
 A retained value within 1% of the allowed span of either bound sets
 `near_bound`. This flag calls for sensitivity testing.
 
@@ -265,6 +265,13 @@ remaining period from April 1 with continuous model state. Compare the
 selected case with the original 8.5 inches out of 9.0. This temporal split
 cannot establish a general parameter rule. Keep any additional candidates
 or selection criteria fixed before inspecting another evaluation period.
+
+On the 4.13 and 4.14 samples, Castro selected its existing rate of 0.14 in/hr.
+Applying that rate to Tenk reduced mean NSE from 0.864 to 0.453 and reduced
+NSE at all four stations. The reverse transfer reduced Castro NSE from 0.863
+to 0.446. Tifton selected 90% and its April–June NSE increased from 0.773 to
+0.826. Volume error increased from +9.7% to +15.0% and modified KGE decreased
+from 0.836 to 0.822. Both examples write a SHA-256 manifest of their outputs.
 
 ## Related Topics
 

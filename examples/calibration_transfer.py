@@ -1,6 +1,7 @@
 """Compare a fixed parameter grid across catchments and across time on HMS samples."""
 
 import argparse
+import hashlib
 from pathlib import Path
 
 import pandas as pd
@@ -85,6 +86,18 @@ def score(case, grid):
 def compare(root, version):
     """Choose parameters using only the donor or development period."""
     root.mkdir(parents=True, exist_ok=False)
+    try:
+        _run_folds(root, version)
+    finally:
+        files = sorted(p for p in root.rglob("*") if p.is_file())
+        with (root / "SHA256SUMS.txt").open("w", encoding="utf-8") as manifest:
+            for path in files:
+                with path.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                print(digest, path.relative_to(root), sep="  ", file=manifest)
+
+
+def _run_folds(root, version):
     rows = []
     for donor, target in (("castro", "tenk"), ("tenk", "castro"), ("tifton", "tifton")):
         temporal = donor == target
