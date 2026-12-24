@@ -2,6 +2,7 @@
 
 import math
 import re
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Union
@@ -9,6 +10,7 @@ from typing import Union
 import pandas as pd
 
 from ._parsing import HmsFileParser
+from ._run_lock import OutputLock, remaining
 from .Decorators import log_call
 from .dss import HmsDss
 from .HmsCalibration import HmsCalibration
@@ -26,6 +28,32 @@ def _component(project, content, kind, name):
     return project.parent / next(
         v for k, v in fields.items() if k.lower() == "filename"
     )
+
+
+def _outputs(project, name):
+    folder = project.parent
+    return folder / f"{name}.log", folder / f"{name}.dss", folder / "results" / f"OPT_{name}.results"
+
+
+def _check_outputs(project, name, project_name, info):
+    folder = project.parent
+    outputs = _outputs(project, name)
+    for path in outputs:
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(path)
+    reserved = {project.stem.casefold(), project_name.casefold()}
+    destinations = {path.resolve() for path in outputs}
+    for run_file in folder.glob("*.run"):
+        runs = HmsFileParser.parse_blocks(HmsFileParser.read_file(run_file), "(?m)^Run")
+        reserved.update(run.casefold() for run in runs)
+        for fields in runs.values():
+            for key in ("Log File", "DSS File"):
+                if fields.get(key) and (folder / fields[key]).resolve() in destinations:
+                    raise ValueError(f"Trial overlaps a simulation run {key}")
+    if name.casefold() in reserved or (
+        info.get("DSS File Name") and (folder / info["DSS File Name"]).resolve() in destinations
+    ):
+        raise ValueError("Choose a trial name distinct from the project and its runs")
 
 
 def _finite(value):
@@ -133,7 +161,7 @@ class HmsOptimization:
                 "Use an integer iteration limit of at least 10 and an integer GMT offset"
             )
         content = HmsFileParser.read_file(project)
-        info = next(iter(HmsFileParser.parse_blocks(content, "(?m)^Project").values()))
+        project_name, info = next(iter(HmsFileParser.parse_blocks(content, "(?m)^Project").items()))
         version = info["Version"]
         if version not in ("4.13", "4.14"):
             raise ValueError("Trial creation supports HEC-HMS 4.13 and 4.14 projects")
@@ -201,17 +229,8 @@ class HmsOptimization:
             f"End Optimization Analysis: {name}",
             "",
         ]
-        if name.casefold() in {item.casefold() for item in (project.stem, *run_blocks)}:
-            raise ValueError(
-                "Choose a trial name distinct from the project and its runs"
-            )
+        _check_outputs(project, name, project_name, info)
         path = project.parent / "optimizer" / f"{name}.optim"
-        for output in (
-            project.parent / f"{name}.dss",
-            project.parent / "results" / f"OPT_{name}.results",
-        ):
-            if output.exists():
-                raise FileExistsError(output)
         path.parent.mkdir(exist_ok=True)
         with path.open("x", encoding="utf-8") as stream:
             stream.write("\n".join(lines))
@@ -248,36 +267,48 @@ class HmsOptimization:
         definition = project.parent / "optimizer" / f"{name}.optim"
         if not definition.is_file():
             raise FileNotFoundError(definition)
-        header = HmsFileParser.read_file(definition).partition("Search Method:")[0]
-        if HmsFileParser._parse_attribute_block(header).get("Version") != version:
-            raise ValueError("Trial and installed HMS versions must match")
-        projects = HmsFileParser.parse_blocks(
-            HmsFileParser.read_file(project), "(?m)^Project"
-        )
-        if len(projects) != 1:
-            raise ValueError("Expected exactly one HMS project")
-        project_name, info = next(iter(projects.items()))
-        if info.get("Version") != version:
-            raise ValueError("Project, trial and installed HMS versions must match")
-        result = project.parent / "results" / f"OPT_{name}.results"
-        if (project.parent / f"{name}.dss").exists():
-            raise FileExistsError(project.parent / f"{name}.dss")
-        if result.exists():
-            raise FileExistsError(result)
-        script = (
-            "from hms.model import JythonHms\n"
-            f"JythonHms.OpenProject(u{project_name!a}, u{str(project.parent)!a})\n"
-            f"JythonHms.ComputeTrial(u{name!a})\nJythonHms.Exit(0)\n"
-        )
-        ok, out, err = HmsJython.execute_script(script, runtime, timeout=timeout)
-        if not ok or not result.is_file():
-            raise RuntimeError(
-                f"Trial {name} did not produce fresh results. {out[-1500:]} {err[:500]}"
+        deadline = time.monotonic() + timeout
+        log, dss, result = _outputs(project, name)
+        result.parent.mkdir(exist_ok=True)
+        with OutputLock([log, dss, result], deadline, f"trial {name}"):
+            text = HmsFileParser.read_file(definition)
+            header = text.partition("Search Method:")[0]
+            for field, expected in (
+                ("Optimization Analysis", name),
+                ("Log File", log.name),
+                ("DSS File", dss.name),
+            ):
+                values = re.findall(rf"(?im)^[ \t]*{field}:[ \t]*(.*)$", text)
+                if [value.strip() for value in values] != [expected]:
+                    raise ValueError(f"Expected one {field}: {expected}")
+            if HmsFileParser._parse_attribute_block(header).get("Version") != version:
+                raise ValueError("Trial and installed HMS versions must match")
+            projects = HmsFileParser.parse_blocks(
+                HmsFileParser.read_file(project), "(?m)^Project"
             )
-        summary = HmsOptimization.read_results(result)
-        if summary["name"] != name:
-            raise ValueError("Unexpected optimization analysis name")
-        return summary
+            if len(projects) != 1:
+                raise ValueError("Expected exactly one HMS project")
+            project_name, info = next(iter(projects.items()))
+            if info.get("Version") != version:
+                raise ValueError("Project, trial and installed HMS versions must match")
+            _check_outputs(project, name, project_name, info)
+            for met in project.parent.glob("*.met"):
+                if re.search(r"(?m)^[ \t]*Depth:[ \t]*0(?:\.0*)?[ \t]*$", HmsFileParser.read_file(met)):
+                    raise ValueError(f"Resolve zero Depth in {met.name} before opening in HMS")
+            script = (
+                "from hms.model import JythonHms\n"
+                f"JythonHms.OpenProject(u{project_name!a}, u{str(project.parent)!a})\n"
+                f"JythonHms.ComputeTrial(u{name!a})\nJythonHms.Exit(0)\n"
+            )
+            ok, out, err = HmsJython.execute_script(script, runtime, timeout=remaining(deadline))
+            if not ok or not result.is_file():
+                raise RuntimeError(
+                    f"Trial {name} did not produce fresh results. {out[-1500:]} {err[:500]}"
+                )
+            summary = HmsOptimization.read_results(result)
+            if summary["name"] != name:
+                raise ValueError("Unexpected optimization analysis name")
+            return summary
 
     @staticmethod
     @log_call

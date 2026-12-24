@@ -670,9 +670,16 @@ def test_independent_runs_in_one_project_are_not_serialized(project, tmp_path):
     a = _child(tmp_path, project, TENK, "A", "wait-for-b", 0, events, log_src=TENK_FINISHED)
     _wait_for(events, "exec-start A")
     b = _child(tmp_path, project, FUTURE, "B", "write", 0.2, events, log_src=CASTRO_FUTURE_FINISHED)
-    for proc in (a, b):
-        out, err = proc.communicate(timeout=120)
-        assert proc.returncode == 0, err
+    try:
+        _, err = b.communicate(timeout=120)
+        assert b.returncode == 0 and "exec-end B" in _events(events), err
+        _, err = a.communicate(timeout=120)
+        assert a.returncode == 0, err
+    finally:
+        for proc in (a, b):
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
     seq = _events(events)
     assert seq.index("exec-end B") < seq.index("exec-end A")   # B ran while A ran
     assert {"result-True A", "result-True B"} <= set(seq)

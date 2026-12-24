@@ -207,8 +207,13 @@ print(summary["converged"], summary["variables"], summary["best_retained"])
 
 The project version selects the trial format. HMS 4.13 stores the scoring
 window in the objective function. HMS 4.14 uses a separate objective target.
-Use the matching HMS installation to compute the trial. Windows discovery
-also checks `%LOCALAPPDATA%/Programs/HEC/HEC-HMS/<version>` for portable builds.
+Use the matching HMS installation to compute the trial. For a portable build,
+set `HEC_HMS_HOME` to the trusted installation directory before starting Python.
+Use a separate working copy per job. Trial computation locks the log, DSS and
+results files and requires fresh, standard destinations (`Fit.log`, `Fit.dss`
+and `results/OPT_Fit.results` for Fit). Resolve zero precipitation depth entries
+in the working copy before opening it. HMS 4.x can clear those values on save,
+so the trial stops before launch and leaves the precipitation unchanged.
 
 Trial creation accepts existing basin parameter keys in Loss Rate, Transform, Baseflow or Channel Route. It supports one flow target, peak-weighted RMS
 error and instance-zero variables. Use a new trial name for each search.

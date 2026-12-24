@@ -197,8 +197,9 @@ class HmsExamples:
         versions = {}
         search_paths = list(cls.DEFAULT_INSTALL_PATHS)
 
-        if os.environ.get("LOCALAPPDATA"):
-            search_paths.append(Path(os.environ["LOCALAPPDATA"]) / "Programs/HEC/HEC-HMS")
+        home = os.environ.get("HEC_HMS_HOME")
+        if home:
+            search_paths.append(Path(home))
         if additional_paths:
             search_paths.extend([Path(p) for p in additional_paths])
 
@@ -209,7 +210,8 @@ class HmsExamples:
 
             logger.debug(f"Scanning {base_path} for HMS installations")
 
-            for item in base_path.iterdir():
+            candidates = [base_path] if (base_path / "samples.zip").is_file() else base_path.iterdir()
+            for item in candidates:
                 if not item.is_dir():
                     continue
 
@@ -219,7 +221,14 @@ class HmsExamples:
 
                 # Check for samples.zip
                 samples_zip = item / "samples.zip"
-                if samples_zip.exists():
+                if samples_zip.is_file():
+                    previous = versions.get(item.name)
+                    if previous is not None:
+                        launchers = ("HEC-HMS.cmd", "HEC-HMS.exe")
+                        if any((previous / f).is_file() for f in launchers) or not any(
+                            (item / f).is_file() for f in launchers
+                        ):
+                            continue
                     versions[item.name] = item
                     logger.info(f"Found HMS {item.name} at {item}")
                 else:

@@ -253,3 +253,83 @@ def test_competing_series(part):
     ]
     with pytest.raises(ValueError, match="found 2"):
         _flow([(p, parse_pathname(p)) for p in paths], None, "X", "Outlet", "FLOW")
+
+
+def test_duplicate_installations(tmp_path, monkeypatch):
+    machine = tmp_path / "machine" / "4.13"
+    portable = tmp_path / "Programs/HEC/HEC-HMS/4.13"
+    for folder in (machine, portable):
+        folder.mkdir(parents=True)
+        (folder / "samples.zip").touch()
+        (folder / "hms.jar").touch()
+    (machine / "HEC-HMS.exe").touch()
+    (machine / "jre/bin").mkdir(parents=True)
+    (machine / "jre/bin/java.exe").touch()
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("HEC_HMS_HOME", str(portable))
+    monkeypatch.setattr(HmsExamples, "_installed_versions", None)
+    monkeypatch.setattr(HmsExamples, "DEFAULT_INSTALL_PATHS", [machine.parent])
+    assert HmsExamples.get_hms_exe("4.13") == machine / "HEC-HMS.exe"
+    for paths in ([portable, machine], [machine, portable]):
+        assert HmsJython.find_hms_executable("4.13", paths, False) == machine
+    monkeypatch.delenv("HEC_HMS_HOME")
+    monkeypatch.setattr(HmsExamples, "_installed_versions", None)
+    monkeypatch.setattr(HmsExamples, "DEFAULT_INSTALL_PATHS", [])
+    assert not HmsExamples.detect_installed_versions()
+
+
+@pytest.fixture
+def trial_files(tmp_path):
+    project = tmp_path / "Example.hms"
+    project.write_text("Project: Example\n     Version: 4.13\nEnd:\n")
+    definition = tmp_path / "optimizer/Fit.optim"
+    definition.parent.mkdir()
+    definition.write_text(
+        "Optimization Analysis: Fit\n     Version: 4.13\n"
+        "     Log File: Fit.log\n     DSS File: Fit.dss\nSearch Method: Simplex\n"
+    )
+    return project, definition
+
+
+@pytest.mark.parametrize("suffix", ["dss", "log"])
+def test_trial_destinations(trial_files, suffix):
+    project, definition = trial_files
+    folder = project.parent
+    runtime = folder / "4.13"
+    original = definition.read_text()
+    baseline = folder / f"Current.{suffix}"
+    baseline.write_bytes(b"baseline")
+    definition.write_text(original.replace(f"Fit.{suffix}", baseline.name))
+    with pytest.raises(ValueError, match="Expected one"):
+        HmsOptimization.compute_trial(project, "Fit", runtime)
+    assert baseline.read_bytes() == b"baseline"
+    definition.write_text(original)
+    field = "DSS File" if suffix == "dss" else "Log File"
+    project.with_suffix(".run").write_text(f"Run: Other\n     {field}: ./Fit.{suffix}\nEnd:\n")
+    with pytest.raises(ValueError, match="overlaps"):
+        HmsOptimization.compute_trial(project, "Fit", runtime)
+
+
+def test_trial_input_and_lock_guards(trial_files):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from hms_commander._run_lock import OutputLock
+
+    project, _ = trial_files
+    folder = project.parent
+    runtime = folder / "4.13"
+    met = folder / "Rain.met"
+    content = b"Description: caf\xe9\r\n     Depth: 0.0\r\n"
+    met.write_bytes(content)
+    with pytest.raises(ValueError, match="zero Depth"):
+        HmsOptimization.compute_trial(project, "Fit", runtime)
+    assert met.read_bytes() == content
+    for target in ("Fit.dss", "Fit.log", "results/OPT_Fit.results"):
+        with OutputLock([folder / target], time.monotonic() + 1), ThreadPoolExecutor(1) as pool:
+            job = pool.submit(HmsOptimization.compute_trial, project, "Fit", runtime, timeout=0)
+            with pytest.raises(TimeoutError, match="lock"):
+                job.result()
+    (folder / "Fit.log").touch()
+    with pytest.raises(FileExistsError):
+        HmsOptimization.compute_trial(project, "Fit", runtime)
