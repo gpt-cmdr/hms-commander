@@ -269,7 +269,7 @@ or selection criteria fixed before inspecting another evaluation period.
 On the 4.13 and 4.14 samples, Castro selected its existing rate of 0.14 in/hr.
 Applying that rate to Tenk reduced mean NSE from 0.864 to 0.453 and reduced
 NSE at all four stations. The reverse transfer reduced Castro NSE from 0.863
-to 0.446. Tifton selected 90% and its April–June NSE increased from 0.773 to
+to 0.446. Tifton selected 90% and its April-June NSE increased from 0.773 to
 0.826. Volume error increased from +9.7% to +15.0% and modified KGE decreased
 from 0.836 to 0.822. Both examples write a SHA-256 manifest of their outputs.
 
