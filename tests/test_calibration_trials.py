@@ -1,0 +1,105 @@
+import math
+
+import pandas as pd
+import pytest
+
+from hms_commander import HmsCalibration, HmsExamples, HmsOptimization
+
+
+def test_pairing():
+    times = pd.date_range("2020-02-01", periods=4, freq="15min")
+    sim = pd.Series([100, 2, 4, 1], index=times)
+    obs = pd.Series([float("nan"), 4, 2, 1], index=times)
+    stats = HmsCalibration.fit_statistics(sim, obs)
+    assert stats["n_compared"] == 3 and stats["n_unpaired"] == 1
+    assert stats["peak_timing_error_min"] == 15
+    assert stats["peak_sim"] == 4
+    assert stats["nse"] == pytest.approx(1 - 8 / (14 / 3))
+    assert stats["pbias_pct"] == 0
+    assert math.isnan(HmsCalibration.fit_statistics(sim, sim * 0)["nse"])
+    with pytest.raises(ValueError, match="common"):
+        HmsCalibration.fit_statistics(sim[:1], obs[1:])
+
+
+@pytest.fixture
+def castro(tmp_path):
+    if "4.13" not in HmsExamples.list_versions():
+        pytest.skip("Requires HEC-HMS 4.13")
+    home = HmsExamples.get_install_path("4.13")
+    if not (home / "samples.zip").is_file():
+        pytest.skip("Requires HEC-HMS 4.13 samples")
+    return home, HmsExamples.extract_project(
+        "castro", version="4.13", output_path=tmp_path
+    )
+
+
+@pytest.mark.requires_java
+def test_castro_flow(castro):
+    _, folder = castro
+    basin = folder / "Castro_1.basin"
+    dss = folder / "Current.dss"
+    assert HmsCalibration.get_observed_gages(basin) == {"Outlet": "Out"}
+    row = HmsCalibration.evaluate_run(basin, dss, "Current").iloc[0]
+    subset = HmsCalibration.evaluate_run(basin, dss, "Current", end="1973-01-16 03:30")
+    assert subset.iloc[0].n_compared == 7
+    assert row.n_compared == 120
+    assert row.nse == pytest.approx(0.862633, abs=1e-5)
+    assert row.peak_timing_error_min == -45
+    with pytest.raises(ValueError, match="Expected one"):
+        HmsCalibration.evaluate_run(basin, dss, "Cur")
+
+
+@pytest.mark.requires_hms
+def test_compute_simplex(castro):
+    home, folder = castro
+    project = folder / "castro.hms"
+    args = (project, "Current", "Fit", "Outlet")
+    params = [
+        ("Subbasin-3", "Loss Rate", "Constant Loss Rate", 0.14, 0.05, 0.30),
+        ("Subbasin-4", "Loss Rate", "Constant Loss Rate", 0.14, 0.04, 0.40),
+    ]
+    with pytest.raises(ValueError, match="two variables"):
+        HmsOptimization.create_trial(*args, params[:1], gmt_offset_ms=-28800000)
+    HmsOptimization.create_trial(
+        *args, params, gmt_offset_ms=-28800000, max_iterations=30
+    )
+    result = HmsOptimization.compute_trial(project, "Fit", home)
+    assert result["evaluations"] > 0
+    assert len(result["variables"]) == 2
+    assert result["best_retained"]["objective"] > 0
+    with pytest.raises(FileExistsError):
+        HmsOptimization.compute_trial(project, "Fit", home)
+
+
+def test_invalid_results(tmp_path):
+    path = tmp_path / "OPT_Incomplete.results"
+    path.write_text('<OptimizationResults status="Running"/>')
+    with pytest.raises(ValueError, match="final"):
+        HmsOptimization.read_results(path)
+
+
+def test_retained_point_is_distinct_from_reported_result(tmp_path):
+    path = tmp_path / "OPT_Fit.results"
+    path.write_text("""
+    <OptimizationResults status="Final">
+      <AnalysisName>Fit</AnalysisName>
+      <Objective goal="Minimize"><FinalValue>20</FinalValue></Objective>
+      <Search type="Simplex" numberIterations="10" numberEvaluations="22" converged="false">
+        <Simplex><Point value="9">2</Point><Point value="8">3</Point></Simplex>
+        <OptimizationVariable displayString="Loss">
+          <ElementName>Subbasin</ElementName><InitialValue>1</InitialValue>
+          <FinalValue>3</FinalValue><LastValue>2</LastValue>
+        </OptimizationVariable>
+      </Search>
+    </OptimizationResults>""")
+    result = HmsOptimization.read_results(path)
+    assert not result["converged"]
+    assert result["reported_objective"] == 20
+    assert result["best_retained"] == {"objective": 8, "values": [3]}
+    path.write_text(
+        path.read_text().replace(
+            'displayString="Loss"', 'displayString="Could not find Loss"'
+        )
+    )
+    with pytest.raises(ValueError, match="recognize"):
+        HmsOptimization.read_results(path)

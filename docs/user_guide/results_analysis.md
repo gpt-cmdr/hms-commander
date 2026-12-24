@@ -136,6 +136,69 @@ else:
 - **Comparison** - `compare_runs()` - Multi-run analysis
 - **Export** - `export_results_to_csv()` - CSV output
 
+## Compare simulated and observed flows
+
+Use the basin model that produced the run DSS file. The following example
+reads the Castro sample results distributed with HEC-HMS 4.13.
+
+```python
+from hms_commander import HmsCalibration, HmsExamples, HmsOptimization
+
+folder = HmsExamples.extract_project("castro", version="4.13", overwrite=False)
+basin = folder / "Castro_1.basin"
+gages = HmsCalibration.get_observed_gages(basin)
+stats = HmsCalibration.evaluate_run(basin, folder / "Current.dss", "Current")
+print(stats[["element", "gage", "n_compared", "nse", "peak_timing_error_min"]])
+```
+
+For each assigned gage, the run must contain one FLOW and one FLOW-OBSERVED
+record for the element with matching units. The gage name comes from the
+basin file. The comparison uses the observed series saved with the run.
+Recompute the run after changing gage assignments.
+
+Pass `start` and `end` to restrict the comparison to an inclusive window.
+For other data sources, pass two flow Series with datetime indexes to
+`HmsCalibration.fit_statistics(simulated, observed)`. All metrics use the same
+finite pairs at matching timestamps, including the peaks. Check `n_unpaired`
+for excluded timestamps in the union of the two series. Positive percent
+bias means overprediction. Positive timing error means a late simulated peak.
+An undefined ratio returns NaN.
+
+## Compute a Simplex optimization trial
+
+Use a fresh working copy. HEC-HMS can rewrite project files during computation.
+This example uses the Castro Current run, its full control window, and Pacific
+standard time (UTC−8). Each tuple specifies the element, method category,
+parameter, initial value, lower bound and upper bound.
+
+```python
+project = folder / "castro.hms"
+variables = [
+    ("Subbasin-3", "Loss Rate", "Constant Loss Rate", 0.14, 0.05, 0.30),
+    ("Subbasin-4", "Loss Rate", "Constant Loss Rate", 0.14, 0.04, 0.40),
+]
+HmsOptimization.create_trial(
+    project, "Current", "Fit", "Outlet", variables,
+    gmt_offset_ms=-28800000, max_iterations=30,
+)
+summary = HmsOptimization.compute_trial(
+    project, "Fit", HmsExamples.get_install_path("4.13")
+)
+print(summary["converged"], summary["variables"], summary["best_retained"])
+```
+
+Trial creation supports HEC-HMS 4.13, one flow target, peak-weighted RMS
+error and instance-zero variables. Use a new trial name for each search.
+To inspect an existing result, call
+`HmsOptimization.read_results(folder / "results" / "OPT_Fit.results")`.
+
+A completed search can reach its iteration limit before convergence.
+`reported_objective` is the HMS summary value. `best_retained` describes the
+best point in the saved simplex, which may omit earlier evaluations.
+The API leaves parameter selection to the caller. Verify any selected values
+in a separate simulation before evaluating a validation period.
+
+
 ## Related Topics
 
 - [API Reference: HmsResults](../api/hms_results.md) - Complete method documentation
