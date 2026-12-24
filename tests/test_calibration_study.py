@@ -50,3 +50,17 @@ def test_study_refuses_changed_script(tmp_path):
         with calibration_study(root, script, [], {}):
             script.write_text("# changed")
     assert json.loads((root / "outcome.json").read_text())["status"] == "failed"
+
+
+@pytest.mark.requires_hms
+def test_truncated_sample_cannot_pass_inventory_check(tmp_path):
+    from examples._calibration_study import preserve_basin_inventory
+    from hms_commander import HmsExamples
+
+    if "4.13" not in HmsExamples.detect_installed_versions():
+        pytest.skip("Requires Castro sample")
+    folder = HmsExamples.extract_project("castro", version="4.13", output_path=tmp_path)
+    basin = folder / "Castro_1.basin"
+    with pytest.raises(ValueError, match="Incomplete calibration basin"):
+        with preserve_basin_inventory(basin):
+            basin.write_bytes(basin.read_bytes()[:1024])

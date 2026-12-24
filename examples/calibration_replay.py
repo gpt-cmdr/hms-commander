@@ -16,9 +16,9 @@ from hms_commander import (
 from hms_commander._parsing import HmsFileParser
 
 if __package__:
-    from ._calibration_study import calibration_study
+    from ._calibration_study import calibration_study, preserve_basin_inventory
 else:
-    from _calibration_study import calibration_study
+    from _calibration_study import calibration_study, preserve_basin_inventory
 
 VERSIONS = ("4.13", "4.14")
 
@@ -44,9 +44,10 @@ def replay(folder, home, summary):
     dss = folder / "Current.dss"
     dss.rename(folder / "shipped.dss")
     script = HmsJython.generate_compute_script(folder, "Current", save_project=False)
-    ok, out, err = HmsJython.execute_script(script, home)
-    if not ok or not dss.is_file():
-        raise RuntimeError((out, err))
+    with preserve_basin_inventory(basin):
+        ok, out, err = HmsJython.execute_script(script, home)
+        if not ok or not dss.is_file():
+            raise RuntimeError((out, err))
     grid = pd.date_range("1973-01-16 03:00", periods=120, freq="5min")
     stats = HmsCalibration.evaluate_run(basin, dss, "Current", expected_index=grid)
     row = stats.iloc[0]
@@ -90,7 +91,8 @@ def run_case(root, version, minimum, cap):
         max_iterations=cap,
     )
     (root / "definition.txt").write_bytes(trial.read_bytes())
-    summary = HmsOptimization.compute_trial(project / "castro.hms", "Fit", home)
+    with preserve_basin_inventory(project / "Castro_1.basin"):
+        summary = HmsOptimization.compute_trial(project / "castro.hms", "Fit", home)
     (root / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
     history = HmsOptimization.get_history(
         project / "results/OPT_Fit.results", project / "Fit.dss"

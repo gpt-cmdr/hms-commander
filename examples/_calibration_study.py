@@ -10,7 +10,8 @@ import platform
 import subprocess
 
 import hms_commander
-from hms_commander import HmsExamples
+from hms_commander import HmsCalibration, HmsExamples
+from hms_commander._parsing import HmsFileParser
 from hms_commander.dss.core import DssCore
 
 
@@ -93,3 +94,20 @@ def calibration_study(root, script, versions, design):
         with (root / "SHA256SUMS.txt").open("x", encoding="utf-8") as stream:
             for path in paths:
                 print(_digest(path), path.relative_to(root), sep="  ", file=stream)
+
+
+@contextmanager
+def preserve_basin_inventory(basin):
+    """Reject sample runs that lose subbasins or observed gages during HMS save."""
+    def inventory():
+        content = HmsFileParser.read_file(basin)
+        names = set(HmsFileParser.parse_blocks(content, "(?m)^Subbasin"))
+        gages = HmsCalibration.get_observed_gages(basin)
+        if not names or not gages:
+            raise ValueError(f"Incomplete calibration basin: {basin}")
+        return names, gages
+
+    before = inventory()
+    yield
+    if inventory() != before:
+        raise ValueError(f"Subbasins or observed gages changed during computation: {basin}")

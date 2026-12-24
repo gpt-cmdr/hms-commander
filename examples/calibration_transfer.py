@@ -9,9 +9,9 @@ from hms_commander import HmsCalibration, HmsExamples, HmsJython
 from hms_commander._parsing import HmsFileParser
 
 if __package__:
-    from ._calibration_study import calibration_study
+    from ._calibration_study import calibration_study, preserve_basin_inventory
 else:
-    from _calibration_study import calibration_study
+    from _calibration_study import calibration_study, preserve_basin_inventory
 
 # Project, run, file, expected grid. All rates are in inches per hour.
 PROJECTS = {
@@ -69,13 +69,12 @@ def compute(root, version, project, value):
     dss = folder / dss_name
     dss.rename(folder / "shipped.dss")
     script = HmsJython.generate_compute_script(folder, run, save_project=False)
-    ok, out, err = HmsJython.execute_script(
-        script, HmsExamples.get_install_path(version)
-    )
-    if not ok or not dss.is_file():
-        raise RuntimeError((out, err))
-    if not basin.is_file() or not basin.stat().st_size:
-        raise RuntimeError(f"HMS left a missing or empty basin file: {basin}")
+    with preserve_basin_inventory(basin):
+        ok, out, err = HmsJython.execute_script(
+            script, HmsExamples.get_install_path(version)
+        )
+        if not ok or not dss.is_file():
+            raise RuntimeError((out, err))
     return basin, dss, run, grid
 
 
