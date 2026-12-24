@@ -331,11 +331,17 @@ come from different checkouts. Each commit field is null when Git metadata
 is unavailable. A commit alone does not identify uncommitted changes.
 
 Check `outcome.json` for `complete` and verify `SHA256SUMS.txt` before using
-the results. A failed study can retain partial tables. An interruption can
-leave the outcome or manifest missing. The examples check the recorded inputs
-again before reporting completion. They also reject runs that lose subbasins
-or change observed gage assignments during computation. The record describes the executed design
-and does not establish that evaluation observations were kept blind.
+the results. With GNU Coreutils, run `sha256sum -c SHA256SUMS.txt` in the
+output directory. Discard incomplete studies, including any with a missing
+manifest. A failed study can retain partial tables.
+
+The examples check the recorded inputs again before reporting completion.
+Source hashes include the checkout's line endings.
+They fingerprint the native DSS package files, Java DSS JARs or both,
+depending on the selected backend. They also reject runs that lose subbasins
+or change observed gage assignments during computation. The record describes
+the executed design and does not establish that evaluation observations
+were kept blind.
 
 The replay requires 4.13 and 4.14. It varies only the Subbasin-4 lower bound
 (0.04 and 0.01 in/hr). It checks convergence, compares retained parameters and

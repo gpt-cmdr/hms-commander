@@ -33,7 +33,9 @@ def test_study_receipts(tmp_path, failure):
         run()
     result = json.loads((root / "outcome.json").read_text())
     assert result["status"] == ("failed" if failure else "complete")
-    lines = (root / "SHA256SUMS.txt").read_text().splitlines()
+    manifest = (root / "SHA256SUMS.txt").read_bytes()
+    assert b"\r" not in manifest
+    lines = manifest.decode("utf-8").splitlines()
     assert len(lines) == 3
     for line in lines:
         digest, path = line.split("  ", 1)
@@ -49,6 +51,26 @@ def test_study_refuses_changed_script(tmp_path):
     with pytest.raises(RuntimeError, match="inputs changed"):
         with calibration_study(root, script, [], {}):
             script.write_text("# changed")
+    assert json.loads((root / "outcome.json").read_text())["status"] == "failed"
+
+
+def test_hash_failure_cannot_publish_partial_manifest(tmp_path, monkeypatch):
+    from examples import _calibration_study as study
+
+    digest = study._digest
+
+    def locked(path):
+        if path.name == "locked.txt":
+            raise PermissionError(path)
+        return digest(path)
+
+    monkeypatch.setattr(study, "_digest", locked)
+    root = tmp_path / "study"
+    with pytest.raises(PermissionError):
+        with calibration_study(root, __file__, [], {}):
+            (root / "a.txt").touch()
+            (root / "locked.txt").touch()
+    assert not (root / "SHA256SUMS.txt").exists()
     assert json.loads((root / "outcome.json").read_text())["status"] == "failed"
 
 

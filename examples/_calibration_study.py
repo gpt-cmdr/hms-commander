@@ -32,6 +32,34 @@ def _revision(root):
         return None
 
 
+def _engine_files(backend):
+    """Hash the selected DSS implementation before and after each study."""
+    files = {}
+    if backend in ("native", "shadow"):
+        from hms_commander.dss._backend import import_native
+
+        package = Path(import_native().__file__).resolve().parent
+        for path in sorted(package.rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts:
+                files["native/" + path.relative_to(package).as_posix()] = _digest(path)
+    if backend in ("java", "shadow"):
+        jars = Path(DssCore._ensure_monolith().jar_dir)
+        for path in sorted(jars.rglob("*.jar")):
+            files["java/" + path.relative_to(jars).as_posix()] = _digest(path)
+    return files
+
+
+def _installation_files(home):
+    java = "jre/bin/java.exe" if (home / "jre/bin/java.exe").is_file() else "jre/bin/java"
+    required = ("hms.jar", java, "samples.zip")
+    runtime = ("bin/javaHeclib.dll", "jre/release", "jre/bin/server/jvm.dll", "jre/lib/modules")
+    return {
+        name: _digest(home / name)
+        for name in (*required, *runtime)
+        if name in required or (home / name).is_file()
+    }
+
+
 def _inputs(script, installs):
     package = Path(hms_commander.__file__).resolve().parent
     sources = {
@@ -49,14 +77,13 @@ def _inputs(script, installs):
         "package_sources": sources,
         "python": platform.python_version(),
         "backend": backend,
+        "dss_files": _engine_files(backend) if installs else {},
         "fast_dss_version": (
-            installed_version("ras-commander-fast-dss") if backend == "native" else None
+            installed_version("ras-commander-fast-dss")
+            if backend in ("native", "shadow") else None
         ),
         "installations": {
-            version: {
-                name: _digest(home / name)
-                for name in ("hms.jar", "jre/bin/java.exe", "samples.zip")
-            }
+            version: _installation_files(home)
             for version, home in installs.items()
         },
     }
@@ -70,10 +97,10 @@ def _write(path, data):
 @contextmanager
 def calibration_study(root, script, versions, design):
     """Create a fresh output tree and record input and output identities."""
-    root.mkdir(parents=True, exist_ok=False)
     script = Path(script).resolve()
     installs = {v: HmsExamples.get_install_path(v) for v in versions}
     inputs = _inputs(script, installs)
+    root.mkdir(parents=True, exist_ok=False)
     _write(root / "study.json", {
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "design": design,
@@ -86,14 +113,25 @@ def calibration_study(root, script, versions, design):
             raise RuntimeError("Study inputs changed during computation")
         status = "complete"
     finally:
-        _write(root / "outcome.json", {
-            "ended_utc": datetime.now(timezone.utc).isoformat(),
-            "status": status,
-        })
-        paths = sorted(p for p in root.rglob("*") if p.is_file())
-        with (root / "SHA256SUMS.txt").open("x", encoding="utf-8") as stream:
-            for path in paths:
-                print(_digest(path), path.relative_to(root), sep="  ", file=stream)
+        outcome = root / "outcome.json"
+        try:
+            lines = [
+                f"{_digest(path)}  {path.relative_to(root).as_posix()}\n"
+                for path in sorted(root.rglob("*")) if path.is_file()
+            ]
+        except Exception:
+            status = "failed"
+            raise
+        finally:
+            _write(outcome, {
+                "ended_utc": datetime.now(timezone.utc).isoformat(),
+                "status": status,
+            })
+        lines.append(f"{_digest(outcome)}  outcome.json\n")
+        pending = root / "SHA256SUMS.tmp"
+        with pending.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.writelines(lines)
+        pending.replace(root / "SHA256SUMS.txt")
 
 
 @contextmanager
