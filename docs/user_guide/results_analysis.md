@@ -182,6 +182,64 @@ totals. Undefined ratios return NaN.
   observations and a positive observed mean. For the method definitions see
   [HEC-HMS goodness-of-fit indices](https://www.hec.usace.army.mil/confluence/hmsdocs/hmstrm/optimization/goodness-of-fit-indices).
 
+## Compare candidates on the same observations
+
+Choose the control grid and crest windows before inspecting the candidate
+scores. Supply instantaneous flow Series with identical units and time zones.
+For example, given observed, original and calibrated Castro outlet flows
+named `observed`, `original` and `calibrated`, check both crests separately.
+
+```python
+import pandas as pd
+from hms_commander import HmsCalibration
+
+grid = pd.date_range("1973-01-16 03:00", periods=120, freq="5min")
+scores = HmsCalibration.evaluate_candidates(
+    {"original": original, "calibrated": calibrated},
+    observed,
+    expected_index=grid,
+    event_windows={
+        "first": ("1973-01-16 06:00", "1973-01-16 08:30"),
+        "second": ("1973-01-16 09:00", "1973-01-16 10:30"),
+    },
+)
+print(scores[["candidate", "window", "nse_for_ranking", "peak_covered"]])
+```
+
+Inspect the `full` row and each event. Raw NSE uses available pairs.
+A missing prediction at a valid observation disqualifies that window from
+NSE ranking. Missing observations shared by the candidates can still
+leave an eligible NSE. Inspect `missing_observed` and coverage before
+accepting the observation record. Peak and volume comparisons need
+complete windows. Equal maxima can make timing ambiguous even when the
+window is complete.
+
+## Check rainfall before comparing calibration and validation periods
+
+A longer control window can change how HMS distributes storm totals over
+earlier intervals. Compare the increments HMS wrote for the same subbasins
+in the short and extended simulations. Use interval ends, skipping the
+initial state. Here the short Castro run ends at 08:55.
+
+```python
+rain = HmsCalibration.compare_precipitation(
+    "short/Current.dss", "full/Current.dss", "Current",
+    element_names=[f"Subbasin-{i}" for i in range(1, 5)],
+    expected_index=pd.date_range("1973-01-16 03:05", periods=71, freq="5min"),
+    atol=1e-8,
+    reference_basin_file="short/Castro_1.basin",
+    candidate_basin_file="full/Castro_1.basin",
+)
+print(rain.loc[~rain["eligible"], ["reason", "first_difference"]])
+```
+
+The tolerance is absolute per increment in the reported depth units.
+For rainfall-only simulations with no canopy, supplying both basin files
+allows the check to use canopy excess when direct precipitation is absent.
+Investigate missing or changed increments before interpreting validation
+scores. Matching depths cannot identify missing input values HMS already
+replaced with zero. Review both run logs.
+
 ## Compute a Simplex optimization trial
 
 Use a fresh working copy. HEC-HMS can rewrite project files during computation.
@@ -240,6 +298,23 @@ print(history.groupby("record").size())
 Keep each curve's DSS ordinates. Objective and variable curves can differ in
 length. Their row numbers cannot establish a common evaluation identity.
 
+### Check the dimension of the saved search
+
+```python
+geometry = HmsOptimization.check_simplex_geometry(
+    folder / "results" / "OPT_Fit.results", history
+)
+print(geometry["converged"], geometry["start_rank"], geometry["rank"])
+```
+
+Use the XML and DSS history from the same trial. Each parameter is scaled
+by its bound span. For two free parameters, three collinear starting points
+give zero triangle area. If the entire history also has rank one, the
+saved vectors explored only a line even if HMS reported convergence.
+Review the bounds and constraints and repeat with an off-line starting
+point when physically appropriate. Full rank alone does not establish
+parameter identifiability.
+
 ## Reproduce the comparisons
 
 From a checkout with the package installed, use new output directories.
@@ -258,7 +333,8 @@ is unavailable. A commit alone does not identify uncommitted changes.
 Check `outcome.json` for `complete` and verify `SHA256SUMS.txt` before using
 the results. A failed study can retain partial tables. An interruption can
 leave the outcome or manifest missing. The examples check the recorded inputs
-again before reporting completion. The record describes the executed design
+again before reporting completion. They also reject runs that lose subbasins
+or change observed gage assignments during computation. The record describes the executed design
 and does not establish that evaluation observations were kept blind.
 
 The replay requires 4.13 and 4.14. It varies only the Subbasin-4 lower bound

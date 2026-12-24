@@ -53,14 +53,21 @@ def test_study_refuses_changed_script(tmp_path):
 
 
 @pytest.mark.requires_hms
-def test_truncated_sample_cannot_pass_inventory_check(tmp_path):
+@pytest.mark.parametrize(
+    "sample,filename,offset,error",
+    [
+        ("castro", "Castro_1.basin", 1024, "Incomplete calibration basin"),
+        ("tenk", "Tenk_1.basin", 4608, "observed gages changed"),
+    ],
+)
+def test_truncated_sample_cannot_pass_inventory_check(tmp_path, sample, filename, offset, error):
     from examples._calibration_study import preserve_basin_inventory
     from hms_commander import HmsExamples
 
     if "4.13" not in HmsExamples.detect_installed_versions():
-        pytest.skip("Requires Castro sample")
-    folder = HmsExamples.extract_project("castro", version="4.13", output_path=tmp_path)
-    basin = folder / "Castro_1.basin"
-    with pytest.raises(ValueError, match="Incomplete calibration basin"):
+        pytest.skip("Requires 4.13 samples")
+    folder = HmsExamples.extract_project(sample, version="4.13", output_path=tmp_path)
+    basin = folder / filename
+    with pytest.raises(ValueError, match=error):
         with preserve_basin_inventory(basin):
-            basin.write_bytes(basin.read_bytes()[:1024])
+            basin.write_bytes(basin.read_bytes()[:offset])
