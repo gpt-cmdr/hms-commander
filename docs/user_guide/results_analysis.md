@@ -155,17 +155,32 @@ print(stats[["element", "gage", "n_compared", "nse", "peak_timing_error_min"]])
 ```
 
 For each assigned gage, the run must contain one FLOW and one FLOW-OBSERVED
-record for the element with matching units. The gage name comes from the
+series for the element with matching units. Multiple DSS date blocks can represent one series. Different locations or intervals remain ambiguous. The gage name comes from the
 basin file. The comparison uses the observed series saved with the run.
 Recompute the run after changing gage assignments.
 
 Pass `start` and `end` to restrict the comparison to an inclusive window.
 For other data sources, pass two flow Series with datetime indexes to
-`HmsCalibration.fit_statistics(simulated, observed)`. All metrics use the same
-finite pairs at matching timestamps, including the peaks. Check `n_unpaired`
-for excluded timestamps in the union of the two series. Positive percent
-bias means overprediction. Positive timing error means a late simulated peak.
-An undefined ratio returns NaN.
+`HmsCalibration.fit_statistics(simulated, observed)`. Scores use finite pairs at matching timestamps. Positive timing error means a late
+simulated peak. Positive percent bias means overprediction for positive observed
+totals. Undefined ratios return NaN.
+
+- Pass an inclusive `expected_index` (a pandas DatetimeIndex) to either function
+  to count gaps absent from both series. Without a grid, `coverage` uses the
+  union of available timestamps. Check `n_unpaired`, `observed_peak_paired`
+  and `simulated_peak_paired` before interpreting paired peaks. An omitted
+  observed peak can leave a perfect NSE on the remaining timestamps.
+- `volume_error_pct` integrates instantaneous flows by the trapezoidal rule
+  on a complete regular grid. Missing pairs or nonpositive observed volume
+  give NaN. Supply the actual run grid to detect shared gaps.
+- `mkge` is one minus the Euclidean distance of correlation (`mkge_r`),
+  mean ratio (`mkge_beta`) and coefficient-of-variation ratio (`mkge_gamma`)
+  from (1, 1, 1). Ratios use simulated over observed. Use positive means
+  and nonconstant series for this metric.
+- `peak_weighted_rmse` weights each squared error by half of one plus the
+  observed flow divided by its mean. This diagnostic requires nonnegative
+  observations and a positive observed mean. For the method definitions see
+  [HEC-HMS goodness-of-fit indices](https://www.hec.usace.army.mil/confluence/hmsdocs/hmstrm/optimization/goodness-of-fit-indices).
 
 ## Compute a Simplex optimization trial
 
@@ -201,11 +216,55 @@ To inspect an existing result, call
 `HmsOptimization.read_results(folder / "results" / "OPT_Fit.results")`.
 
 A completed search can reach its iteration limit before convergence.
-`reported_objective` is the HMS summary value. `best_retained` describes the
-best point in the saved simplex, which may omit earlier evaluations.
-The API leaves parameter selection to the caller. Verify any selected values
-in a separate simulation before evaluating a validation period.
+Treat `reported_objective` as the raw HMS summary. It may describe a different
+evaluation from the variables' `final` values. The trial DSS flow can also
+represent the last evaluation. In Castro tests on both versions, the 30-iteration
+summary was 222.59 while the best retained point scored about 54.98.
+Use `best_retained["values"]` in variable order only after checking convergence
+and constraints. Replay that point in a separate simulation before ranking trials.
+A retained value within 1% of the allowed span of either bound sets
+`near_bound`. This flag calls for sensitivity testing.
 
+```python
+history = HmsOptimization.get_history(
+    folder / "results" / "OPT_Fit.results", folder / "Fit.dss"
+)
+print(history.groupby("record").size())
+```
+
+Keep each curve's DSS ordinates. Objective and variable curves can differ in
+length. Their row numbers cannot establish a common evaluation identity.
+
+## Reproduce the comparisons
+
+From a checkout with the package installed, use new output directories.
+
+```bash
+python examples/calibration_replay.py replay-output
+python examples/calibration_transfer.py transfer-output --version 4.14
+```
+
+The replay requires 4.13 and 4.14. It varies only the Subbasin-4 lower bound
+(0.04 and 0.01 in/hr). It checks convergence, compares retained parameters and
+nine flow series exactly across versions, and allows 0.001 cfs between each
+retained objective and its independent replay. The output includes trial files,
+DSS histories, scores and a SHA-256 manifest. Castro has missing precipitation
+at the Fire Dept. gage that HMS fills with zero. Agreement on this event
+does not establish predictive accuracy.
+
+The transfer example runs either version. It selects a common constant loss
+rate (0.04, 0.14 or 0.24 in/hr) by mean raw NSE on one donor project, then
+scores the other project and its original settings. It reverses the roles
+of Castro and Tenk, keeping all four Tenk gages together. Each donor receives
+three searches by direct simulation. The original sample settings may already
+reflect local observations. Treat this as a workflow check on two examples.
+
+For Tifton the same script sets tension capacity to 60%, 70% or 90% of soil
+storage capacity. It selects on January through March and evaluates the
+remaining period from April 1 with continuous model state. Compare the
+selected case with the original 8.5 inches out of 9.0. This temporal split
+cannot establish a general parameter rule. Keep any additional candidates
+or selection criteria fixed before inspecting another evaluation period.
 
 ## Related Topics
 

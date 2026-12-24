@@ -24,9 +24,9 @@ def test_pairing():
 @pytest.fixture(params=["4.13", "4.14"])
 def castro(tmp_path, request):
     version = request.param
-    if version not in HmsExamples.list_versions():
+    home = HmsExamples.detect_installed_versions().get(version)
+    if home is None:
         pytest.skip(f"Requires HEC-HMS {version}")
-    home = HmsExamples.get_install_path(version)
     if not (home / "samples.zip").is_file():
         pytest.skip(f"Requires HEC-HMS {version} samples")
     return home, HmsExamples.extract_project(
@@ -76,7 +76,19 @@ def test_compute_simplex(castro):
     assert result["reported_objective"] == pytest.approx(222.59, abs=0.01)
     assert result["evaluations"] > 0
     assert len(result["variables"]) == 2
-    assert result["best_retained"]["objective"] > 0
+    assert not result["converged"]
+    assert result["best_retained"]["objective"] == pytest.approx(54.978597, abs=1e-4)
+    assert result["best_retained"]["values"] == pytest.approx(
+        [0.209577, 0.040355], abs=1e-5
+    )
+    assert result["variables"][1]["near_bound"]
+    history = HmsOptimization.get_history(
+        folder / "results/OPT_Fit.results", folder / "Fit.dss"
+    )
+    assert history["record"].nunique() == 3
+    assert history.loc[
+        (history.record == "objective") & (history.ordinate == 30), "value"
+    ].item() == pytest.approx(222.59, abs=0.01)
     with pytest.raises(FileExistsError):
         HmsOptimization.compute_trial(project, "Fit", home)
 
@@ -143,3 +155,91 @@ def test_414_objective_target(tmp_path):
     )
     with pytest.raises(ValueError, match="single-target"):
         HmsOptimization.read_results(path)
+
+
+def test_constant_and_unpaired_peak():
+    idx = pd.date_range("2020-01-01", periods=3, freq="h")
+    sim = pd.Series([1, 2, 3], index=idx)
+    flat = HmsCalibration.fit_statistics(sim, sim * 0 + 0.1)
+    assert math.isnan(flat["nse"]) and math.isnan(flat["rsr"])
+    assert math.isnan(flat["mkge"])
+    obs = pd.Series([1, 100, 3], index=idx)
+    gap = HmsCalibration.fit_statistics(sim.drop(idx[1]), obs)
+    assert gap["nse"] == 1 and not gap["observed_peak_paired"]
+    assert gap["coverage"] == pytest.approx(2 / 3)
+    scaled = HmsCalibration.fit_statistics(2 * sim, sim)
+    assert scaled["mkge"] == pytest.approx(0)
+    assert scaled["mkge_gamma"] == pytest.approx(1)
+    assert scaled["volume_error_pct"] == pytest.approx(100)
+    assert math.isnan(gap["volume_error_pct"])
+    assert math.isnan(HmsCalibration.fit_statistics(-sim, -obs)["pbias_pct"])
+
+
+def test_embedded_end(tmp_path):
+    basin = tmp_path / "basin.basin"
+    basin.write_text(
+        "Junction: A\n     Description: Backend: v2\n     Observed Hydrograph Gage: B\nEnd:\n"
+    )
+    assert HmsCalibration.get_observed_gages(basin) == {"A": "B"}
+
+
+@pytest.mark.requires_hms
+@pytest.mark.requires_java
+def test_tifton_multiblock(castro):
+    home, folder = castro
+    tifton = HmsExamples.extract_project(
+        "tifton", version=home.name, output_path=folder.parent
+    )
+    args = (tifton / "Tifton.basin", tifton / "1970_simulation.dss", "1970 simulation")
+    assert HmsCalibration.evaluate_run(*args).iloc[0].n_compared == 4321
+    assert (
+        HmsCalibration.evaluate_run(*args, start="1970-03-01", end="1970-03-31")
+        .iloc[0]
+        .n_compared
+        == 744
+    )
+
+
+def test_shared_gap_and_reversing_flow():
+    grid = pd.date_range("2020-01-01", periods=4, freq="h")
+    flow = pd.Series([1, 2, 4], index=grid.delete(2))
+    result = HmsCalibration.fit_statistics(flow, flow, expected_index=grid)
+    assert result["coverage"] == 0.75
+    assert math.isnan(result["volume_error_pct"])
+    with pytest.raises(ValueError, match="grid"):
+        HmsCalibration.fit_statistics(flow, flow, expected_index=grid[:-1])
+
+
+@pytest.mark.parametrize(
+    "field", ["InitialValue", "LastValue", "FinalValue", "objective"]
+)
+def test_nonfinite_trial(tmp_path, field):
+    path = tmp_path / "bad.results"
+    xml = """<OptimizationResults status="Final"><Objective goal="Minimize"><FinalValue>42</FinalValue></Objective>
+    <Search type="Simplex" converged="true" numberIterations="1" numberEvaluations="3">
+    <OptimizationVariable><InitialValue>1</InitialValue><FinalValue>2</FinalValue><LastValue>3</LastValue></OptimizationVariable>
+    </Search></OptimizationResults>"""
+    token = {
+        "InitialValue": ">1<",
+        "FinalValue": ">2<",
+        "LastValue": ">3<",
+        "objective": ">42<",
+    }[field]
+    path.write_text(xml.replace(token, ">NaN<"))
+    with pytest.raises(ValueError, match="nonfinite"):
+        HmsOptimization.read_results(path)
+
+
+@pytest.mark.parametrize("part", ["A", "E"])
+def test_competing_series(part):
+    from hms_commander.dss.catalog import parse_pathname
+    from hms_commander.HmsCalibration import _flow
+
+    paths = [
+        "//OUTLET/FLOW/01JAN1970/1HOUR/RUN:X/",
+        "/OTHER/OUTLET/FLOW/01JAN1970/1HOUR/RUN:X/"
+        if part == "A"
+        else "//OUTLET/FLOW/01JAN1970/5MIN/RUN:X/",
+    ]
+    with pytest.raises(ValueError, match="found 2"):
+        _flow([(p, parse_pathname(p)) for p in paths], None, "X", "Outlet", "FLOW")

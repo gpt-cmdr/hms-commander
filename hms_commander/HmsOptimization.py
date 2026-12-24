@@ -6,8 +6,11 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Union
 
+import pandas as pd
+
 from ._parsing import HmsFileParser
 from .Decorators import log_call
+from .dss import HmsDss
 from .HmsCalibration import HmsCalibration
 from .HmsJython import HmsJython
 
@@ -25,7 +28,17 @@ def _component(project, content, kind, name):
     )
 
 
-def _variables(parameters):
+def _finite(value):
+    if value is None or not math.isfinite(float(value)):
+        raise ValueError(f"Missing or nonfinite optimization value {value!r}")
+    return float(value)
+
+
+def _variables(parameters, basin):
+    elements = HmsFileParser.parse_blocks(
+        HmsFileParser.read_file(basin),
+        "(?m)^(?:Subbasin|Reach|Reservoir|Junction|Diversion|Source|Sink)",
+    )
     seen = set()
     lines = []
     for item in parameters:
@@ -33,6 +46,8 @@ def _variables(parameters):
         for text in (element, category, parameter):
             if not text.strip() or not text.isprintable() or text != text.strip():
                 raise ValueError(f"Invalid optimization field {text!r}")
+        if element not in elements:
+            raise ValueError(f"Unknown optimization element {element!r}")
         key = (element.casefold(), category.casefold(), parameter.casefold())
         if key in seen:
             raise ValueError(f"Duplicate variable {element} / {parameter}")
@@ -170,7 +185,7 @@ class HmsOptimization:
             "End Objective Function:",
             "",
             *targets,
-            *_variables(parameters),
+            *_variables(parameters, basin),
             f"End Optimization Analysis: {name}",
             "",
         ]
@@ -210,7 +225,7 @@ class HmsOptimization:
             Parsed results including the convergence flag.
         """
         project = Path(project_file).resolve(strict=True)
-        runtime = Path(hms_exe_path)
+        runtime = Path(hms_exe_path).resolve()
         installed = HmsJython._get_hms_version(
             runtime.parent if runtime.is_file() else runtime
         )
@@ -224,6 +239,14 @@ class HmsOptimization:
         header = HmsFileParser.read_file(definition).partition("Search Method:")[0]
         if HmsFileParser._parse_attribute_block(header).get("Version") != version:
             raise ValueError("Trial and installed HMS versions must match")
+        projects = HmsFileParser.parse_blocks(
+            HmsFileParser.read_file(project), "(?m)^Project"
+        )
+        if len(projects) != 1:
+            raise ValueError("Expected exactly one HMS project")
+        project_name, info = next(iter(projects.items()))
+        if info.get("Version") != version:
+            raise ValueError("Project, trial and installed HMS versions must match")
         result = project.parent / "results" / f"OPT_{name}.results"
         if (project.parent / f"{name}.dss").exists():
             raise FileExistsError(project.parent / f"{name}.dss")
@@ -231,10 +254,10 @@ class HmsOptimization:
             raise FileExistsError(result)
         script = (
             "from hms.model import JythonHms\n"
-            f"JythonHms.OpenProject(u{project.stem!a}, u{str(project.parent)!a})\n"
+            f"JythonHms.OpenProject(u{project_name!a}, u{str(project.parent)!a})\n"
             f"JythonHms.ComputeTrial(u{name!a})\nJythonHms.Exit(0)\n"
         )
-        ok, out, err = HmsJython.execute_script(script, hms_exe_path, timeout=timeout)
+        ok, out, err = HmsJython.execute_script(script, runtime, timeout=timeout)
         if not ok or not result.is_file():
             raise RuntimeError(
                 f"Trial {name} did not produce fresh results. {out[-1500:]} {err[:500]}"
@@ -254,7 +277,10 @@ class HmsOptimization:
 
         Returns:
             Search counts, convergence, reported objective, parameter values
-            and the best retained simplex point in parameter order.
+            and the best retained simplex point in parameter order. The raw
+            reported_objective can describe a different evaluation from final.
+            Replay the retained values before ranking trials. near_bound marks
+            a retained value within 1% of the allowed range of either bound.
         """
         root = ET.parse(results_file).getroot()
         search = root.find("Search")
@@ -289,10 +315,17 @@ class HmsOptimization:
                 {
                     "element": var.findtext("ElementName"),
                     "parameter": label,
+                    "pathname": record,
+                    "minimum": _finite(var.get("minConstraint"))
+                    if "minConstraint" in var.attrib
+                    else None,
+                    "maximum": _finite(var.get("maxConstraint"))
+                    if "maxConstraint" in var.attrib
+                    else None,
                     "units": var.get("units"),
-                    "initial": float(var.findtext("InitialValue")),
-                    "final": float(var.findtext("FinalValue")),
-                    "last": float(var.findtext("LastValue")),
+                    "initial": _finite(var.findtext("InitialValue")),
+                    "final": _finite(var.findtext("FinalValue")),
+                    "last": _finite(var.findtext("LastValue")),
                 }
             )
         if not variables:
@@ -308,13 +341,65 @@ class HmsOptimization:
             points.append({"objective": score, "values": values})
         goal = root.find("Objective").attrib["goal"]
         choose = {"Minimize": min, "Maximize": max}[goal]
+        best = choose(points, key=lambda p: p["objective"], default=None)
+        for i, variable in enumerate(variables):
+            low, high = variable["minimum"], variable["maximum"]
+            variable["near_bound"] = None
+            if best and low is not None and high is not None:
+                value = best["values"][i]
+                variable["near_bound"] = min(value - low, high - value) <= 0.01 * (
+                    high - low
+                )
+                variable["in_bounds"] = low <= value <= high
+        target = targets[0] if targets else root.find("Objective")
         return {
+            "objective_pathname": target.findtext("EvaluationValueRecord/DssPathname"),
             "name": root.findtext("AnalysisName"),
             "converged": search.get("converged") == "true",
             "iterations": int(search.attrib["numberIterations"]),
             "evaluations": int(search.attrib["numberEvaluations"]),
             "goal": goal,
-            "reported_objective": float(reported),
+            "reported_objective": _finite(reported),
             "variables": variables,
-            "best_retained": choose(points, key=lambda p: p["objective"], default=None),
+            "best_retained": best,
         }
+
+    @staticmethod
+    @log_call
+    def get_history(
+        results_file: Union[str, Path], dss_file: Union[str, Path]
+    ) -> pd.DataFrame:
+        """Read each saved evaluation curve without aligning unequal histories.
+
+        Args:
+            results_file: Final optimization XML identifying the DSS records.
+            dss_file: Matching trial DSS file.
+
+        Returns:
+            Long table of record identifier, pathname, ordinate and value.
+            Ordinates are local to each record. They need not be iteration numbers.
+        """
+        summary = HmsOptimization.read_results(results_file)
+        records = [("objective", summary["objective_pathname"])]
+        records.extend(
+            (f"variable_{i}", var["pathname"])
+            for i, var in enumerate(summary["variables"])
+        )
+        frames = []
+        for label, path in records:
+            if not path:
+                raise ValueError(f"No evaluation pathname for {label}")
+            curve = HmsDss.read_paired_data(dss_file, path)
+            if curve is None:
+                raise ValueError(f"No evaluation history for {path}")
+            frames.append(
+                pd.DataFrame(
+                    {
+                        "record": label,
+                        "pathname": path,
+                        "ordinate": curve["x_values"],
+                        "value": curve["y_values"],
+                    }
+                )
+            )
+        return pd.concat(frames, ignore_index=True)

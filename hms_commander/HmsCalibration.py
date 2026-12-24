@@ -14,18 +14,19 @@ from .dss.core import DssCore
 
 
 def _flow(catalog, dss_file, run, element, kind):
-    matches = [
-        path
+    # D identifies a storage block. A single read returns the whole regular series.
+    matches = {
+        tuple(parts[k] for k in "ABCEF"): path
         for path, parts in catalog
         if parts["B"] == element.upper()
         and parts["C"] == kind
         and parts["F"] == "RUN:" + run.upper()
-    ]
+    }
     if len(matches) != 1:
         raise ValueError(
             f"Expected one {kind} record for {element} in {run}, found {len(matches)}"
         )
-    frame = HmsDss.read_timeseries(dss_file, matches[0])
+    frame = HmsDss.read_timeseries(dss_file, next(iter(matches.values())))
     values = frame["value"]
     return values.where(DssCore._valid_value_mask(values)), str(
         frame.attrs.get("units") or ""
@@ -66,12 +67,18 @@ class HmsCalibration:
 
     @staticmethod
     @log_call
-    def fit_statistics(simulated: pd.Series, observed: pd.Series) -> dict[str, float]:
+    def fit_statistics(
+        simulated: pd.Series,
+        observed: pd.Series,
+        *,
+        expected_index: pd.DatetimeIndex | None = None,
+    ) -> dict[str, float | bool]:
         """Compare finite flow pairs at exact common timestamps.
 
         Args:
             simulated: Simulated flow with a unique DatetimeIndex.
-            observed: Observed flow with matching units and time convention.
+            observed: Observed instantaneous flow in the same units.
+            expected_index: Optional complete grid, including shared gaps.
 
         Returns:
             Counts, fit metrics and peak errors. Positive errors mean high or late
@@ -89,25 +96,70 @@ class HmsCalibration:
         pairs = pd.concat(
             [simulated, observed], axis=1, keys=["sim", "obs"]
         ).sort_index()
-        valid = pairs.astype(float).replace([np.inf, -np.inf], np.nan).dropna()
+        if expected_index is not None:
+            if (
+                not isinstance(expected_index, pd.DatetimeIndex)
+                or expected_index.hasnans
+                or not expected_index.is_unique
+                or expected_index.tz != pairs.index.tz
+                or not pairs.index.isin(expected_index).all()
+            ):
+                raise ValueError(
+                    "Expected grid must contain every timestamp and use the same time zone"
+                )
+            pairs = pairs.reindex(expected_index).sort_index()
+        pairs = pairs.astype(float).replace([np.inf, -np.inf], np.nan)
+        valid = pairs.dropna()
         if valid.empty:
             raise ValueError("No finite flow pairs at common timestamps")
         s, o = valid["sim"], valid["obs"]
         error = s - o
         spread = ((o - o.mean()) ** 2).sum()
-        ratio = (error**2).sum() / spread if spread else np.nan
+        varying = o.max() > o.min() and spread > 0
+        ratio = (error**2).sum() / spread if varying else np.nan
+        r = s.corr(o) if varying and s.max() > s.min() else np.nan
+        beta = s.mean() / o.mean() if o.mean() > 0 else np.nan
+        gamma = s.std() / o.std() / beta if varying and beta > 0 else np.nan
+        weighted = (
+            np.sqrt((error**2 * (o + o.mean()) / (2 * o.mean())).mean())
+            if o.min() >= 0 and o.mean() > 0
+            else np.nan
+        )
+        # Integrate instantaneous flow only on a complete regular grid.
+        volume = np.nan
+        if (
+            len(valid) == len(pairs)
+            and len(valid) >= 2
+            and valid.index.to_series().diff().dropna().nunique() == 1
+        ):
+            denominator = o.iloc[:-1].sum() + o.iloc[1:].sum()
+            if denominator > 0:
+                volume = (
+                    100 * (error.iloc[:-1].sum() + error.iloc[1:].sum()) / denominator
+                )
         return {
             "n_compared": len(valid),
+            "n_simulated": int(pairs.sim.count()),
+            "n_observed": int(pairs.obs.count()),
+            "coverage": len(valid) / len(pairs),
+            "observed_peak_paired": pairs.obs.idxmax() in valid.index,
+            "simulated_peak_paired": pairs.sim.idxmax() in valid.index,
+            "volume_error_pct": volume,
+            "peak_weighted_rmse": weighted,
+            "mkge_r": r,
+            "mkge_beta": beta,
+            "mkge_gamma": gamma,
+            "mkge": 1 - np.sqrt((r - 1) ** 2 + (beta - 1) ** 2 + (gamma - 1) ** 2),
             "n_unpaired": len(pairs) - len(valid),
             "nse": 1 - ratio,
             "rsr": np.sqrt(ratio),
             "rmse": np.sqrt((error**2).mean()),
             "mae": error.abs().mean(),
-            "pbias_pct": 100 * error.sum() / o.sum() if o.sum() else np.nan,
+            "pbias_pct": 100 * error.sum() / o.sum() if o.sum() > 0 else np.nan,
             "peak_sim": s.max(),
             "peak_obs": o.max(),
             "peak_error_pct": 100 * (s.max() - o.max()) / o.max()
-            if o.max()
+            if o.max() > 0
             else np.nan,
             "peak_timing_error_min": (s.idxmax() - o.idxmax()).total_seconds() / 60,
         }
@@ -121,6 +173,7 @@ class HmsCalibration:
         *,
         start: str | None = None,
         end: str | None = None,
+        expected_index: pd.DatetimeIndex | None = None,
     ) -> pd.DataFrame:
         """Evaluate a run at every assigned observed hydrograph gage.
 
@@ -130,6 +183,7 @@ class HmsCalibration:
             run_name: Simulation run name without the RUN prefix.
             start: Optional inclusive first timestamp.
             end: Optional inclusive last timestamp.
+            expected_index: Complete grid for the selected window.
 
         Returns:
             One row per assignment with element, gage, units and fit statistics.
@@ -150,7 +204,7 @@ class HmsCalibration:
                     f"Missing or incompatible flow units for {element}: {units!r}, {other!r}"
                 )
             stats = HmsCalibration.fit_statistics(
-                sim.loc[start:end], obs.loc[start:end]
+                sim.loc[start:end], obs.loc[start:end], expected_index=expected_index
             )
             rows.append(dict(element=element, gage=gage, units=units, **stats))
         return pd.DataFrame(rows)
