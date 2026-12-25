@@ -9,10 +9,13 @@ only; hydrologic parameter estimation is intentionally deferred.
 from __future__ import annotations
 
 import json
+import math
+import numbers
 import re
 import shutil
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
@@ -1141,6 +1144,7 @@ class HmsBasinBuilder:
         template_control_path: Path,
         control_path: Path,
         control_name: str,
+        time_interval_minutes: Optional[float] = None,
     ) -> Path:
         """Clone a control file and rename it for TauDEM import scaffolding."""
         content = HmsBasinBuilder._read_text_with_fallback(template_control_path)
@@ -1154,6 +1158,18 @@ class HmsBasinBuilder:
                 rf"\1{description_line}\n",
                 content,
                 count=1,
+                flags=re.MULTILINE,
+            )
+        if time_interval_minutes is not None:
+            interval_text = (
+                str(int(time_interval_minutes))
+                if float(time_interval_minutes).is_integer()
+                else f"{float(time_interval_minutes):g}"
+            )
+            content = re.sub(
+                r"^(\s+Time Interval:).*$",
+                rf"\1 {interval_text}",
+                content,
                 flags=re.MULTILINE,
             )
         return HmsBasinBuilder._write_text(control_path, content)
@@ -1363,6 +1379,103 @@ class HmsBasinBuilder:
         ]
         return HmsBasinBuilder._write_text(control_path, "\n".join(lines))
 
+    # Sub-reach count written when the compute time step is unknown (legacy default).
+    MUSKINGUM_DEFAULT_STEPS = 5
+    # HEC-HMS guidance: the compute time step should not exceed 0.29 x SCS lag.
+    SCS_LAG_TIMESTEP_RATIO = 0.29
+    # HEC-HMS 4.13 hard bounds on Muskingum Number of Subreaches (hms/model/basin/j/N.class, msg 41165).
+    MUSKINGUM_MIN_STEPS = 1
+    MUSKINGUM_MAX_STEPS = 100
+
+    @staticmethod
+    @log_call
+    def compute_safe_muskingum_steps(k_hours: float, x: float, dt_minutes: float) -> int:
+        """
+        Choose a Muskingum sub-reach count in ``[1, 100]`` that keeps routing weights non-negative.
+
+        With ``N`` sub-reaches each sub-reach has travel time ``K/N``, and the
+        Muskingum weights ``C1``, ``C2`` and ``C3`` are all non-negative exactly when
+
+            2 K X / dt  <=  N  <=  2 K (1 - X) / dt
+
+        (``K`` and ``dt`` in the same time unit), intersected with HEC-HMS 4.13's
+        permitted input range ``1 <= N <= 100``.  Exact rational arithmetic
+        (``fractions.Fraction`` from the decimal float representation) is used so
+        boundary comparisons have no floating-point epsilon ambiguity or overflow.
+        The returned ``N`` is the integer nearest ``K / dt`` clamped into that
+        intersection.
+
+        When the intersection is empty (e.g. ``X = 0.5`` with non-integer ``K / dt``,
+        ``dt > 2 K (1 - X)``, or ``2 K X / dt > 100``), no HEC-HMS-valid sub-reach
+        count avoids a negative weight.  A warning is logged and
+        ``min(100, max(1, round(K / dt)))`` is returned.
+
+        Args:
+            k_hours: Muskingum K for the whole reach, in hours (> 0)
+            x: Muskingum X (0 <= X <= 0.5)
+            dt_minutes: Compute time step, in minutes (> 0)
+
+        Returns:
+            int: Number of sub-reaches (``Muskingum Steps``), in ``[1, 100]``
+
+        Raises:
+            ValueError: If any argument is a ``bool``, non-real, non-finite,
+                ``k_hours <= 0``, ``dt_minutes <= 0``, or ``x`` outside ``[0, 0.5]``
+
+        Example:
+            >>> HmsBasinBuilder.compute_safe_muskingum_steps(4.0, 0.2, 5)
+            48
+        """
+        def _to_exact_fraction(raw: Any, param_name: str) -> Fraction:
+            if isinstance(raw, bool) or not isinstance(raw, numbers.Real):
+                raise ValueError(f"{param_name} must be a real number, got {raw!r}")
+            if isinstance(raw, numbers.Rational):
+                return Fraction(raw.numerator, raw.denominator)
+            raw_float = float(raw)
+            if not math.isfinite(raw_float):
+                raise ValueError(f"{param_name} must be finite, got {raw!r}")
+            return Fraction(str(raw_float))
+
+        k_frac = _to_exact_fraction(k_hours, "k_hours")
+        x_frac = _to_exact_fraction(x, "x")
+        dt_frac = _to_exact_fraction(dt_minutes, "dt_minutes")
+
+        if k_frac <= 0:
+            raise ValueError(f"k_hours must be positive and finite, got {k_hours!r}")
+        if dt_frac <= 0:
+            raise ValueError(f"dt_minutes must be positive and finite, got {dt_minutes!r}")
+        if not (0 <= x_frac <= Fraction(1, 2)):
+            raise ValueError(f"x must be finite and in [0, 0.5], got {x!r}")
+
+        k_min_frac = k_frac * 60
+
+        lo_frac = (2 * k_min_frac * x_frac) / dt_frac
+        hi_frac = (2 * k_min_frac * (1 - x_frac)) / dt_frac
+        lower = max(HmsBasinBuilder.MUSKINGUM_MIN_STEPS, math.ceil(lo_frac))
+        upper = min(HmsBasinBuilder.MUSKINGUM_MAX_STEPS, math.floor(hi_frac))
+        target = min(
+            HmsBasinBuilder.MUSKINGUM_MAX_STEPS,
+            max(HmsBasinBuilder.MUSKINGUM_MIN_STEPS, int(round(k_min_frac / dt_frac))),
+        )
+
+        if lower <= upper:
+            return min(max(target, lower), upper)
+
+        def _fmt_frac(val: Fraction) -> str:
+            try:
+                return f"{float(val):.3f}"
+            except OverflowError:
+                return f"{val.numerator}/{val.denominator}"
+
+        logger.warning(
+            f"No Muskingum sub-reach count in "
+            f"[{HmsBasinBuilder.MUSKINGUM_MIN_STEPS}, {HmsBasinBuilder.MUSKINGUM_MAX_STEPS}] "
+            f"keeps all routing weights non-negative for K={k_hours} hr, X={x}, "
+            f"dt={dt_minutes} min (stable range {_fmt_frac(lo_frac)} <= N <= "
+            f"{_fmt_frac(hi_frac)}); using N={target}"
+        )
+        return target
+
     @staticmethod
     @log_call
     def write_basin_scaffold(
@@ -1371,8 +1484,17 @@ class HmsBasinBuilder:
         basin_name: str,
         hms_version_profile: str = "4.13",
         terminal_node_mode: str = "sink",
+        time_interval_minutes: Optional[float] = None,
     ) -> Path:
-        """Write an HMS 4.13-style basin scaffold from a TauDEM HMS spec."""
+        """Write an HMS 4.13-style basin scaffold from a TauDEM HMS spec.
+
+        ``time_interval_minutes`` is the compute time step of the control
+        specification the basin will run with.  When given, each reach's
+        ``Muskingum Steps`` comes from ``compute_safe_muskingum_steps`` and a
+        warning is logged for subbasins whose SCS lag is less than
+        ``dt / 0.29``.  When omitted, ``Muskingum Steps`` is
+        ``MUSKINGUM_DEFAULT_STEPS`` (5), as before.
+        """
         HmsBasinBuilder._validate_supported_hms_profile(hms_version_profile)
         terminal_mode = HmsBasinBuilder._validate_terminal_node_mode(terminal_node_mode)
 
@@ -1389,6 +1511,12 @@ class HmsBasinBuilder:
         bounds = HmsBasinBuilder._spec_bounds(spec, crs_value)
         sqlite_name = basin_path.with_suffix(".sqlite").name
         unit_system = HmsBasinBuilder._normalize_unit_system(spec.get("unit_system", "English"))
+        if time_interval_minutes is not None:
+            time_interval_minutes = float(time_interval_minutes)
+            if not math.isfinite(time_interval_minutes) or time_interval_minutes <= 0:
+                raise ValueError("time_interval_minutes must be positive")
+        muskingum_x = 0.2
+        short_lag_subbasins: List[str] = []
 
         lines: List[str] = [
             f"Basin: {basin_name}",
@@ -1411,6 +1539,11 @@ class HmsBasinBuilder:
             latlon = HmsBasinBuilder._point_to_latlon(record["centroid_x"], record["centroid_y"], crs)
             area_value = record["area_sqmi"] if unit_system == "English" else record["area_sqkm"]
             lag_minutes = max(5.0, round(max(record.get("area_sqmi", 0.1), 0.1) * 30.0, 3))
+            if (
+                time_interval_minutes is not None
+                and time_interval_minutes > HmsBasinBuilder.SCS_LAG_TIMESTEP_RATIO * lag_minutes
+            ):
+                short_lag_subbasins.append(str(record["name"]))
             fields = [
                 ("Last Modified Date", timestamp["date"]),
                 ("Last Modified Time", timestamp["time"]),
@@ -1443,6 +1576,12 @@ class HmsBasinBuilder:
             line = shape(record["geometry"])
             midpoint = line.interpolate(0.5, normalized=True)
             routing_k = max(1.0, round(max(record.get("length_mi", 0.1), 0.1) * 2.0, 3))
+            if time_interval_minutes is None:
+                muskingum_steps = HmsBasinBuilder.MUSKINGUM_DEFAULT_STEPS
+            else:
+                muskingum_steps = HmsBasinBuilder.compute_safe_muskingum_steps(
+                    routing_k, muskingum_x, time_interval_minutes
+                )
             fields = [
                 ("Last Modified Date", timestamp["date"]),
                 ("Last Modified Time", timestamp["time"]),
@@ -1456,11 +1595,21 @@ class HmsBasinBuilder:
                 ("Route", "Muskingum"),
                 ("Initial Variable", "Combined Inflow"),
                 ("Muskingum K", routing_k),
-                ("Muskingum x", 0.2),
-                ("Muskingum Steps", 5),
+                ("Muskingum x", muskingum_x),
+                ("Muskingum Steps", muskingum_steps),
                 ("Channel Loss", "None"),
             ]
             HmsBasinBuilder._append_block(lines, f"Reach: {record['name']}", fields)
+
+        if short_lag_subbasins:
+            preview = ", ".join(short_lag_subbasins[:5])
+            more = f" and {len(short_lag_subbasins) - 5} more" if len(short_lag_subbasins) > 5 else ""
+            logger.warning(
+                f"Time step {time_interval_minutes:g} min exceeds "
+                f"{HmsBasinBuilder.SCS_LAG_TIMESTEP_RATIO} x SCS lag for "
+                f"{len(short_lag_subbasins)} subbasin(s): {preview}{more}; "
+                "HEC-HMS will warn about the lag-to-time-step ratio"
+            )
 
         junction_records = list(spec["junctions"])
         if terminal_mode == "junction":
@@ -1646,12 +1795,27 @@ class HmsBasinBuilder:
         run_name: str,
         hms_version_profile: str = "4.13",
         terminal_node_mode: str = "sink",
+        time_interval_minutes: Optional[float] = None,
     ) -> Dict[str, Path]:
-        """Clone a real HMS project shell and stage a TauDEM import into it."""
+        """Clone a real HMS project shell and stage a TauDEM import into it.
+
+        ``time_interval_minutes`` is passed to ``write_basin_scaffold`` to size
+        the Muskingum sub-reaches for that compute time step.
+        """
         from .HmsPrj import HmsPrj
 
         HmsBasinBuilder._validate_supported_hms_profile(hms_version_profile)
         HmsBasinBuilder._validate_terminal_node_mode(terminal_node_mode)
+        if time_interval_minutes is not None:
+            if (
+                isinstance(time_interval_minutes, bool)
+                or not isinstance(time_interval_minutes, numbers.Real)
+                or not math.isfinite(float(time_interval_minutes))
+                or float(time_interval_minutes) <= 0
+            ):
+                raise ValueError(
+                    f"time_interval_minutes must be positive and finite, got {time_interval_minutes!r}"
+                )
 
         template_project_dir = Path(template_project_dir)
         output_dir = Path(output_dir)
@@ -1685,6 +1849,7 @@ class HmsBasinBuilder:
             basin_name=basin_name,
             hms_version_profile=hms_version_profile,
             terminal_node_mode=terminal_node_mode,
+            time_interval_minutes=time_interval_minutes,
         )
         HmsBasinBuilder.write_sqlite_geometry(
             spec=spec,
@@ -1696,7 +1861,12 @@ class HmsBasinBuilder:
         template_met_path = Path(project.met_df.iloc[0]["full_path"])
         template_control_path = Path(project.control_df.iloc[0]["full_path"])
         HmsBasinBuilder._clone_placeholder_met(template_met_path, met_path, met_name, basin_name)
-        HmsBasinBuilder._clone_placeholder_control(template_control_path, control_path, control_name)
+        HmsBasinBuilder._clone_placeholder_control(
+            template_control_path,
+            control_path,
+            control_name,
+            time_interval_minutes=time_interval_minutes,
+        )
 
         HmsBasinBuilder._register_project_block(
             hms_path=project.project_file,
@@ -1812,6 +1982,7 @@ class HmsBasinBuilder:
             run_name=run_name,
             hms_version_profile=hms_version_profile,
             terminal_node_mode=terminal_node_mode,
+            time_interval_minutes=time_interval_minutes,
         )
 
         unit_system = HmsBasinBuilder._normalize_unit_system(spec.get("unit_system", "English"))

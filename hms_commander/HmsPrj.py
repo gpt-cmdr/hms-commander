@@ -25,6 +25,7 @@ from datetime import datetime
 import pandas as pd
 
 from .LoggingConfig import get_logger, log_call
+from ._parsing import HmsFileParser
 from ._project_registry import parse_project_components
 
 logger = get_logger(__name__)
@@ -651,7 +652,9 @@ class HmsPrj:
                 'loss_method': attrs.get('LossRate', attrs.get('Loss', '')),
                 'initial_deficit': self._safe_float(attrs.get('Initial Deficit')),
                 'maximum_deficit': self._safe_float(attrs.get('Maximum Deficit')),
-                'constant_rate': self._safe_float(attrs.get('Constant Rate')),
+                'constant_rate': self._safe_float(
+                    attrs.get(HmsFileParser.basin_parameter_key(attrs, 'Constant Rate'))
+                ),
                 'percolation_rate': self._safe_float(attrs.get('Percolation Rate')),
                 'percent_impervious': self._safe_float(attrs.get('Percent Impervious Area')),
                 'curve_number': self._safe_float(attrs.get('Curve Number')),

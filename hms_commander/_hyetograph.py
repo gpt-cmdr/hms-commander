@@ -11,6 +11,7 @@ duration when the input covers the full storm.
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import numpy as np
@@ -60,31 +61,47 @@ def resample_incremental_pattern(
     return resampled
 
 
-def shift_incremental_peak(
-    pattern: np.ndarray,
-    current_peak_pct: float,
-    target_peak_pct: float,
-) -> np.ndarray:
-    """Shift an incremental pattern to a target peak position and renormalize."""
+def peak_block_index(n: int, peak_position_pct: float) -> int:
+    """Return the 0-based index of the peak block among ``n`` blocks."""
 
-    shifted = np.asarray(pattern, dtype=float).copy()
-    n = len(shifted)
-    current_peak_idx = int(current_peak_pct / 100 * n)
-    target_peak_idx = int(target_peak_pct / 100 * n)
-    shift = target_peak_idx - current_peak_idx
+    return min(max(int(math.floor(peak_position_pct / 100.0 * n + 1e-9)), 0), n - 1)
 
-    if shift == 0:
-        return shifted
 
-    shifted = np.roll(shifted, shift)
-    if shift > 0:
-        shifted[:shift] = shifted[shift]
-    else:
-        shifted[shift:] = shifted[shift - 1]
+def alternating_block_order(n: int, peak: int) -> np.ndarray:
+    """Return block positions in HMS alternating-block placement order.
 
-    total = shifted.sum()
-    if total != 0:
-        shifted = shifted / total
+    The first position is ``peak``. Later positions alternate before and after
+    it, starting before; when one side is full, the rest go to the other side.
+    """
+
+    order = [peak]
+    lo, hi = peak - 1, peak + 1
+    place_before = True
+    while len(order) < n:
+        if (place_before and lo >= 0) or hi >= n:
+            order.append(lo)
+            lo -= 1
+        else:
+            order.append(hi)
+            hi += 1
+        place_before = not place_before
+    return np.array(order, dtype=int)
+
+
+def shift_incremental_peak(pattern: np.ndarray, target_peak_pct: float) -> np.ndarray:
+    """Move the peak of an alternating-block pattern to ``target_peak_pct``.
+
+    The blocks are read in placement order around the current peak and placed in
+    the same order around the target. Every block is kept, so the total depth and
+    the nested depth of each sub-duration do not change.
+    """
+
+    source = np.asarray(pattern, dtype=float)
+    n = len(source)
+    shifted = np.empty(n)
+    target_order = alternating_block_order(n, peak_block_index(n, target_peak_pct))
+    source_order = alternating_block_order(n, int(np.argmax(source)))
+    shifted[target_order] = source[source_order]
     return shifted
 
 

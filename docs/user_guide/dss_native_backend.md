@@ -24,7 +24,7 @@ pip install "hms-commander[dss]"     # adds the Java backend (needs Java 8 or la
 ```
 
 !!! warning "Behaviour change in the next release: native is the default"
-    Up to 0.5.0 the Java backend was the default and the engine was optional. Now, with
+    Up to 0.7.0 the Java backend was the default and the engine was optional. Now, with
     `HmsDss.backend` and `HMS_COMMANDER_DSS_BACKEND` unset, hms-commander uses the native
     engine whenever it imports, and Java only when it does not. The first DSS call logs
     the backend in use at INFO on the `hms_commander.dss` logger. To keep Java:
@@ -42,27 +42,35 @@ pip install "hms-commander[dss]"     # adds the Java backend (needs Java 8 or la
 !!! note "Availability"
     The engine is published on PyPI as
     [`ras-commander-fast-dss`](https://pypi.org/project/ras-commander-fast-dss/) from
-    release **0.1.0**; hms-commander requires **0.1.2** or later
-    ([0.1.2 on PyPI](https://pypi.org/project/ras-commander-fast-dss/0.1.2/),
-    [release notes](https://github.com/gpt-cmdr/ras-commander-fast-dss/releases/tag/v0.1.2); MIT AND
+    release **0.1.0**; hms-commander accepts **0.1.2** up to, not including, **0.4**
+    ([0.3.0 on PyPI](https://pypi.org/project/ras-commander-fast-dss/0.3.0/),
+    [release notes](https://github.com/gpt-cmdr/ras-commander-fast-dss/releases/tag/v0.3.0); MIT AND
     BSD-3-Clause; source:
     [gpt-cmdr/ras-commander-fast-dss](https://github.com/gpt-cmdr/ras-commander-fast-dss),
     [changelog](https://github.com/gpt-cmdr/ras-commander-fast-dss/blob/main/CHANGELOG.md)).
-    0.1.2 ships abi3 wheels for CPython 3.10 and later on Windows x86_64 and on Linux
-    x86_64 and aarch64 (manylinux and musllinux), and an sdist; 0.1.3 adds macOS wheels.
-    hms-commander requests `ras-commander-fast-dss>=0.1.2,<0.2` only on CPython for
-    Windows AMD64, Linux x86_64/aarch64 and macOS arm64/x86_64, so pip never builds the
-    Rust source distribution. Elsewhere (PyPy, other machines) the engine is not
-    installed and the default backend is Java.
+    0.3.0 ships abi3 wheels for CPython 3.10 and later on Windows x86_64, on Linux x86_64
+    and aarch64 (manylinux and musllinux) and on macOS arm64 (11.0 and later) and x86_64
+    (10.12 and later), and an sdist. hms-commander requests the engine only on those
+    platforms, so pip installs a wheel and does not build the Rust source distribution.
+    Elsewhere (PyPy, other machines) the engine is not installed and the default backend
+    is Java.
 
-Check the installed engine from Python. The engine defines no `__version__`; ask the
-package metadata, and gate code on `FEATURES` rather than on a version:
+    | Platform (CPython) | Range hms-commander requests |
+    |---|---|
+    | Windows AMD64, Linux x86_64 and aarch64 | `ras-commander-fast-dss>=0.1.2,<0.4` |
+    | macOS arm64 and x86_64 | `ras-commander-fast-dss>=0.3.0,<0.4` |
+
+    macOS starts at 0.3.0 because 0.1.2 and 0.2.0 have no macOS wheels. The hms-commander
+    test suite runs on Windows and Linux; it has not been run on macOS.
+
+Check the installed engine from Python. Ask the package metadata (the engine defines
+`__version__` only from 0.1.3), and gate code on `FEATURES` rather than on a version:
 
 ```python
 from importlib.metadata import version
 from hms_commander import HmsDss
 
-print(version("ras-commander-fast-dss"))        # '0.1.2'
+print(version("ras-commander-fast-dss"))        # for example '0.3.0'
 caps = HmsDss.get_capabilities()
 print(caps.attrs["native_available"], caps.attrs["engine_features"])
 ```
@@ -84,7 +92,7 @@ set HMS_COMMANDER_DSS_BACKEND=java
 
 With neither set, `HmsDss.get_backend()` returns `native` when `ras_commander_fast_dss`
 imports and `java` when it is missing or fails to load. The first call logs the choice
-once at INFO, for example `DSS backend: native (ras-commander-fast-dss 0.1.2, the
+once at INFO, for example `DSS backend: native (ras-commander-fast-dss 0.3.0, the
 default)`. An explicit `native` without the engine raises `ImportError`; it never falls
 back to Java.
 
@@ -108,7 +116,7 @@ pyjnius; `java` needs pyjnius; `shadow` needs the engine (without it, shadow run
   also works in a container, on a locked-down workstation or in a service. Check the
   [differences](#differences-from-the-java-backend); each one is deliberate.
 - **`java`**: select it where results must come from HEC Monolith, or to reproduce
-  results computed with hms-commander 0.5.0 or earlier. It needs Java 8 or later and
+  results computed with hms-commander 0.7.0 or earlier. It needs Java 8 or later and
   pyjnius (`pip install "hms-commander[dss]"`).
 - **`shadow`**: use it to qualify the native backend on your own files before you switch.
   It returns native read results, keeps your files written by Java, and logs every
@@ -200,6 +208,26 @@ Both backends now behave the same in two cases where they used to differ:
   pathname that holds another kind of record on both backends (the engine's
   `DssUnsupportedRecordError` is chained). `read_paired_data` and `get_peak_value` still
   return None.
+
+## Differences between engine versions
+
+hms-commander runs on engines 0.1.2 to 0.3.x. These changes after 0.1.2 can be seen through
+hms-commander; see the
+[engine changelog](https://github.com/gpt-cmdr/ras-commander-fast-dss/blob/main/CHANGELOG.md)
+for the rest. The defaults (`sync`, the lock policy, `align`, merging into a stored series)
+are the same in all of them.
+
+| From | Change | Where it shows |
+|---|---|---|
+| 0.1.3 | Weekly to yearly series are accepted only when every value reads back at its given time in HEC-DSS; other series raise `ValueError` before anything is written. 0.1.2 checked a calendar progression: it wrote some series that HEC-DSS reads back at other times, and refused some valid ones, such as a DSS6 yearly series from 3 March 2019 | `write_timeseries` with a calendar E part |
+| 0.1.3 | DSS6 weekly to yearly series stored with a time offset read at the times HEC's current library gives; 0.1.2 reads some values a day early | `read_timeseries`, `get_peak_value` |
+| 0.1.3 | Reading a record of another kind raises `DssUnsupportedRecordError`, which is now also a `ValueError`, the type the Java path raises. In 0.1.2 it is only a `RuntimeError` | `read_timeseries`, `read_paired_data_all`, `read_profile` |
+| 0.1.3 | Creating a file raises `DssPublishError` (an `OSError`) where the file system supports neither hard links nor an atomic no-replace rename, such as FAT, exFAT and some network shares. Create the file on another file system and copy it to a path that does not exist yet; do not use the copy until it is complete | Every native write to a new file, `repair` |
+| 0.1.3 | Historical SNODAS header times are imported instead of refused | `import_gridded` (see [Gridded import](#gridded-import-and-grid-tools)) |
+| 0.1.3 | `align="snap_out"`, and an `alignment` report on each record under `"vortex"` and `"snap_out"` | `import_gridded`, `import_arrays`, `import_zarr` |
+
+The engine's `write_batch` (0.1.3), `mode="replace"` and `set_write_clock` (0.3.0) have no
+hms-commander wrapper. Call them on `ras_commander_fast_dss` directly.
 
 ## Write rules
 
@@ -308,7 +336,7 @@ HmsDssGrid.grid_to_point("storm.dss", "subbasins.geojson", "NAME", "subbasin_ave
                          parts={"A": "SHG", "F": "PASS2"})
 ```
 
-Engine 0.1.2 adds these sources to `import_gridded` (feature flags in brackets):
+From engine 0.1.2, `import_gridded` also reads these sources (feature flags in brackets):
 
 - **NCEP Stage IV GRIB1** (2002 to July 2020) total precipitation over 1, 6 or 24 hours
   on the polar stereographic HRAP grid (`gridded_grib1_stage4`). Other GRIB1 variants are
@@ -321,9 +349,12 @@ Engine 0.1.2 adds these sources to `import_gridded` (feature flags in brackets):
   UTC of the file's date, and SWE and snow depth are INST-VAL at 06:00 UTC.
   `snodas_times="vortex"` gives HEC-Vortex 1.1.0's timing and types for compatibility
   (daily totals one day later, typed PER-AVER). Products without a qualified
-  interpretation (the snowpack average temperature, historical melt and sublimation files)
-  are refused unless the call names one of those options. The whole SNODAS grid is larger
-  than one DSS grid record can hold, so clip it with `envelope`.
+  interpretation (the snowpack average temperature, and melt with time code `T0001`)
+  are refused unless the call names one of those options. Engine 0.1.2 also refuses
+  melt and sublimation files dated before 2019-02-05 and precipitation files dated before
+  2008-10-23. Engines from 0.1.3 import them with the period their headers state, which is
+  23 hours, so consecutive daily records leave one hour uncovered. The whole SNODAS grid
+  is larger than one DSS grid record can hold, so clip it with `envelope`.
 - **A loose GeoTIFF with a `<name>.aux.xml`** that supplies only nodata and statistics.
 
 `import_gridded`, `import_arrays` and `import_zarr` use every core by default
@@ -377,9 +408,9 @@ SHG lattice (below).
   (both routes) and the `HmsDssGrid` engine tools that write. When a writer creates a new
   file, the stated value also reaches the engine's `create()`. Left unstated
   (`sync=None`), hms-commander sends nothing and the installed engine's own default
-  applies. Engine 0.1.2 has three modes:
+  applies. Engines from 0.1.2 have three modes:
 
-    | Value | Engine 0.1.2 behaviour |
+    | Value | Behaviour (engine 0.1.2 and later) |
     |---|---|
     | `"end"` (default) or `True` | One flush to disk at the end of each write call. A call that stores several records (the importer, grid tools, `grid_to_point`) flushes once, after its last record. |
     | `"step"` | A flush at every flush point of the transaction. This is what `True` meant up to 0.1.1; pass `"step"` to keep that behaviour. |
@@ -399,7 +430,7 @@ SHG lattice (below).
                             sync="none")
     ```
 
-- **Held handles.** In engine 0.1.2 a `ras_commander_fast_dss.DssFile` session keeps one
+- **Held handles.** From engine 0.1.2, a `ras_commander_fast_dss.DssFile` session keeps one
   native read+write handle from its first write until `close()` or the end of its `with`
   block. **Close the session before renaming, replacing or deleting its file.** On
   Windows, `os.replace` onto a file a session holds fails. The hms-commander writers
@@ -408,8 +439,8 @@ SHG lattice (below).
   within each call, so they hold no session between calls. The rule matters when your own
   code opens a `DssFile` on a file that hms-commander, HEC-HMS or another tool will also
   write, rename or delete.
-- **DSS6 irregular patterns.** Engine 0.1.2 refuses to write a DSS6 irregular-pattern time
-  series (an `IR-` E part with a `TS-` D part) unless the engine call opts in. The
+- **DSS6 irregular patterns.** The engine (0.1.2 and later) refuses to write a DSS6
+  irregular-pattern time series (an `IR-` E part with a `TS-` D part) unless the engine call opts in. The
   hms-commander time-series writers write regular intervals only, so they do not expose
   the opt-in.
 

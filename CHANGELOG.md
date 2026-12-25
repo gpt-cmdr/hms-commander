@@ -28,11 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     alter: DSS6 units or types longer than 8 characters, non-ASCII pathnames, infinity in
     paired data;
   - `get_catalog` of a file that is not a DSS file raises instead of returning `[]`.
-- **`ras-commander-fast-dss>=0.1.2,<0.2` is now a core dependency** on CPython for
-  Windows AMD64, Linux x86_64/aarch64 and macOS arm64/x86_64 (it was in the `dss` extra,
-  without macOS). The `dss` extra now holds the Java backend's dependencies only. The
-  engine requires only numpy and pandas, with no version pins. macOS wheels arrive with
-  engine 0.1.3, when the floor moves to `>=0.1.3`.
+- **`ras-commander-fast-dss` is now a core dependency** (it was in the `dss` extra), with
+  the same ranges: `>=0.1.2,<0.4` on CPython for Windows AMD64 and Linux x86_64/aarch64,
+  and `>=0.3.0,<0.4` on CPython for macOS arm64/x86_64. The `dss` extra now holds the
+  Java backend's dependencies only. The engine requires only numpy and pandas, with no
+  version pins.
 
 ### Fixed
 
@@ -50,6 +50,158 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Native reads of a record of another kind** (`read_timeseries` or `read_grid` on a
   paired-data or time-series pathname) raised the engine's `DssUnsupportedRecordError`
   (a `RuntimeError`); they now raise `ValueError`, as the Java backend does.
+
+### Added
+
+- The native-engine CI job runs the test suite on the default backend, checks that it
+  resolves to native, and also runs on macOS.
+
+## [0.7.0] - 2026-12-19
+
+### Added
+
+- `HmsTauDEM.dinfflowdir` and `HmsTauDEM.dinfdistdown` step wrappers. `dinfflowdir`
+  runs on taudem-fast in `auto` mode; `dinfdistdown` (HAND: `stat_method="min",
+  dist_method="v"`) runs on C++ TauDEM.
+- `threads=` on HmsTauDEM steps and `run_standard_delineation`: a positive integer, or
+  `"mpi_processes"` to use the MPI process count, sets `RAYON_NUM_THREADS` for
+  taudem-fast processes. A caller's own `RAYON_NUM_THREADS` wins. The default (`None`)
+  sets nothing, as before.
+- The TauDEM run report lists each step's engine and reason under `step_engines`.
+- `HmsBasinBuilder.compute_safe_muskingum_steps(k_hours, x, dt_minutes)` chooses a
+  Muskingum sub-reach count `N` in `[1, 100]` (HEC-HMS 4.13's permitted range) with
+  `2KX/dt <= N <= 2K(1-X)/dt`, the range in which all three routing weights are
+  non-negative. Using exact rational arithmetic, it returns the integer nearest `K/dt`
+  in that bounded range, and logs a warning and returns `min(100, max(1, round(K/dt)))`
+  when no integer lies in it.
+- `write_basin_scaffold` and `bootstrap_taudem_project` take
+  `time_interval_minutes`. When given, each reach's `Muskingum Steps` comes from
+  `compute_safe_muskingum_steps` (instead of a fixed 5), the cloned control's
+  `Time Interval` is synced to `time_interval_minutes`, and one warning lists the
+  subbasins whose SCS lag is less than `dt / 0.29`. `bootstrap_taudem_atlas14_project`
+  forwards its `time_interval_minutes` (default `5` minutes). When `write_basin_scaffold`
+  or `bootstrap_taudem_project` omits `time_interval_minutes`, `Muskingum Steps` stays
+  `5` and the template control interval is preserved. With the fixed 5, a 4-hour reach
+  at a 5-minute step had `C1 = -14.2/81.8`, so a dry start routed a rising inflow to a
+  negative outflow.
+- `HmsArf.compute_kcda_cdas` (and `build_kcda_arf_table`) return `cda` (model area
+  units), `area_unit` (`"sq mi"` for English, `"km2"` for Metric, from the basin's
+  `Unit System:`), `cda_sqmi` and `cda_ac`.
+- `CITATION.cff`, a Contributor Covenant 2.1 `CODE_OF_CONDUCT.md`, and a `Tests`
+  workflow that runs the offline test suite on Ubuntu and Windows with Python 3.11
+  and 3.12.
+
+### Changed
+
+- **The `dss` extra (and so `all`) accepts `ras-commander-fast-dss` 0.2 and 0.3.** The range
+  is now `>=0.1.2,<0.4` (was `>=0.1.2,<0.2`) on CPython for Windows AMD64 and Linux
+  x86_64/aarch64. The DSS tests pass on 0.1.2 and 0.3.0. Java stays the default backend.
+  - **macOS:** the extra now installs the engine on CPython for macOS arm64 and x86_64, with
+    the range `>=0.3.0,<0.4`. 0.1.2 and 0.2.0 have no macOS wheels, so the separate floor
+    keeps pip from building an older source distribution. The hms-commander tests have not
+    been run on macOS.
+  - A new install gets 0.3.0. Compared with 0.1.2, native writes of weekly to yearly series
+    are refused with `ValueError` when HEC-DSS would read a value back at another time; DSS6
+    weekly to yearly series with a time offset read at HEC's times; a native read of a record
+    of another kind raises an error that is also a `ValueError`, as on Java; and creating a
+    file on a file system with neither hard links nor an atomic no-replace rename (such as
+    FAT or exFAT) raises `OSError`. See "Differences between engine versions" in `docs/user_guide/dss_native_backend.md`.
+
+### Removed
+
+- **Breaking:** `HmsArf.compute_kcda_cdas` and `build_kcda_arf_table` no longer return
+  `cda_acres`. It held the basin's area units (square miles or square kilometers), not
+  acres. Use `cda` for the same values, or `cda_ac` for acres.
+
+### Fixed
+
+- `HmsTauDEM` `auto` mode no longer runs taudem-fast on raster inputs it misreads.
+  `taudem_fast_input_incompatibility` checks each existing input's TIFF header: not a
+  TIFF, compression other than none/LZW/Deflate, georeferencing outside the GeoTIFF
+  tags (for example a `.tfw` world file) or an `.aux.xml` geotransform sends the step
+  to C++ TauDEM, with the reason in `engine_reason`. taudem-fast 0.1.2 and earlier
+  exit 0 on a `.tfw`-georeferenced GeoTIFF and write outputs on the wrong grid
+  (gpt-cmdr/TauDEM-fast#14). `resolve_engine(check_inputs=False)` turns the check off.
+- `HmsArf.apply_arf(arf_table=...)` scales every global `Depth:` line by the mean ARF
+  when no `Subbasin:` block anywhere in the met file carries `Depth:` lines (such as
+  Frequency Based Hypothetical met files with empty `Subbasin:` blocks) and preserves
+  the line break before `End:` in per-subbasin updates. Previously, the global fallback
+  was unreachable when empty `Subbasin:` blocks existed (`depths_modified == 0`).
+  Only table subbasins that are in the met file count toward the mean, and a call that
+  changes no depths logs a warning.
+- `HmsArf.lookup_arf_from_dar` is continuous at the first positive curve point: when
+  the first knot area is positive, the curve is anchored at `(0, 1.0)` and interpolated
+  linearly to its first point (explicit zero-area knots are preserved as given).
+  Results change at or below the first positive curve area when its ARF is below 1.0.
+- `[0.3.1]` entries that named `HmsDss.write_timeseries` are marked as corrections:
+  that release did not include it, and it was added in 0.5.0. The
+  `write_timeseries` examples in `docs/data_formats/` use its `times`/`values`
+  arguments, and the `create_dss_pathname` example in `docs/user_guide/dss_operations.md`
+  uses `data_type`.
+- `FrequencyStorm.generate_hyetograph` and `generate_from_ddf` changed the nested
+  depth-duration values when `peak_position_pct` was not 67. The peak shift dropped blocks
+  at one end of the storm, filled the other end with a constant, and rescaled. Every
+  sub-duration maximum of the 24-hour, 5-minute storm was 1.3 to 1.8 percent low at 25, 33
+  and 50 percent, and 1.2 percent high at 75 percent. The blocks are now rearranged around
+  the new peak with the HMS alternating-block order. Storms at the default 67 percent do not
+  change.
+
+## [0.6.1] - 2026-12-03
+
+### Changed
+
+- **taudem-fast installs with hms-commander.** On Windows x64 and Linux x86_64,
+  `pip install hms-commander` installs the
+  [`taudem-fast`](https://pypi.org/project/taudem-fast/) package
+  (`taudem-fast>=0.1.1,<0.2`), which carries the release executable, so
+  `HmsTauDEM`'s default `engine="auto"` runs on taudem-fast with no download or
+  `PATH` setup. It is found after `taudem_fast_path`, `TAUDEM_FAST_EXE` and
+  `search_paths` and before `PATH`, from the package's install record; the GPL
+  package is never imported. The source is reported as `"taudem-fast package"`.
+
+## [0.6.0] - 2026-12-03
+
+### Changed
+
+- **`HmsTauDEM` runs the ported TauDEM tools on taudem-fast by default.**
+  - Every step chooses an engine. With `engine="auto"` (the default, or the
+    `TAUDEM_ENGINE` environment variable), a step runs on
+    [taudem-fast](https://github.com/gpt-cmdr/TauDEM-fast) when the binary is found
+    and supports the tool and its options. Otherwise it runs on C++ TauDEM.
+    `engine="taudem"` keeps the previous all-C++ behavior; `engine="taudem-fast"`
+    fails a step taudem-fast cannot run.
+  - taudem-fast is found through `taudem_fast_path`, `TAUDEM_FAST_EXE`,
+    `search_paths` or `PATH` (`HmsTauDEM.find_taudem_fast`). It needs no MPI. On
+    taudem-fast, an outlet-free `streamnet` gets `--emulate-ranks mpi_processes`
+    for the C++ link numbering.
+  - In `run_standard_delineation`, PitRemove, D8FlowDir, AreaD8 and Threshold run
+    on taudem-fast. MoveOutletsToStreams, StreamNet with outlets and GridNet stay
+    on C++ TauDEM. Step results add `engine` and `engine_reason`.
+    `validate_environment` adds `engines`, `engine_reasons` and the taudem-fast
+    path, source and version. It requires `mpiexec` only for C++ steps.
+  - New helpers: `normalize_engine`, `find_taudem_fast`, `taudem_fast_version`,
+    `taudem_fast_unsupported` and `resolve_engine`.
+  - On the Logan test DEM, `auto` and all-C++ runs wrote identical rasters and
+    StreamNet tables. `tests/test_taudem_fast_parity.py` repeats the comparison when
+    `TAUDEM_PARITY_DEM` is set.
+
+### ⚠️ Breaking changes
+
+- **hms-commander now requires Python 3.11.5 or later** (`requires-python = ">=3.11.5"`).
+  Python 3.10 is end-of-life, and pip will not install this release on it. Users on 3.10
+  can stay on hms-commander 0.5.0.
+  - The floor is 3.11.5, not 3.11.0, because the patched soupsieve releases (3.0.2 and
+    later) require it. The patched Pillow (13.0.0) and tornado (6.6) releases require
+    Python 3.11.
+  - The development `uv.lock` no longer keeps a Python 3.10 branch. That branch held
+    Pillow 12.3.0, tornado 6.5.10 and soupsieve 2.10, which were the subject of every open
+    Dependabot alert on the lock.
+  - The Python 3.10 classifier, the 3.10 CI job, the `py310` black target and an
+    `importlib.resources` fallback for Python 3.8 were removed.
+  - No behaviour changes on Python 3.11.5 and later.
+
+### Fixed
+
 - **A script that used `HmsHuc` or `HmsGaugeStudy` could hang at interpreter exit.**
   pygeohydro runs its requests on async-retriever's event-loop thread. In
   async-retriever 0.19.3, the atexit cleanup's `stop()` can wait for ever when that
@@ -80,13 +232,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   The test session's handling of the loop thread (added with the native CI) now calls the
   same code.
-
-### Added
-
-- The native-engine CI job runs the test suite on the default backend and checks that it
-  resolves to native, and has a `macos-latest` leg. That leg is skipped, with the reason
-  in the log, until PyPI has an accepted macOS wheel, and does not block until it has
-  qualified.
 
 ## [0.5.0] - 2026-11-14
 
@@ -229,7 +374,7 @@ The sections below give the full detail.
 
 ### Added
 
-- **DSS Time Series Writing** (`HmsDss.write_timeseries`) for writing HMS time series data to HEC-DSS files (CLB-507).
+- *Correction:* this list previously named `HmsDss.write_timeseries` (CLB-507). 0.3.1 did not include it; `HmsDss.write_timeseries` was added in 0.5.0.
 - **HMS Output Parsing** (`HmsOutput`, `HmsMessage`, `ComputeResult`) for structured parsing of HMS compute log output.
 - **TauDEM Integration** (`HmsTauDEM`, `HmsTerrain`) for direct TauDEM execution wrappers with command manifests and run reports.
 - **Watershed Verification** (`HmsWatershedVerification`) for boundary handoff outlet selection, figures, and CRS audit support.
@@ -251,7 +396,7 @@ The sections below give the full detail.
 ### Fixed
 
 - `HmsJython` `SaveProject` and `Compute` calls corrected to match HMS Jython API signatures.
-- `HmsDss.write_timeseries` QAQC fixes for correct DSS pathname handling and documentation (CLB-507).
+- *Correction:* this list previously named `HmsDss.write_timeseries` QAQC fixes (CLB-507); that method was not in 0.3.1 (see Added).
 - `HmsArf.apply_arf` global depth bug fix.
 - Phantom API references removed from docs and examples (CLB-340).
 - Normalized Atlas 14 manual metric depth overrides before writing HMS frequency-storm depths.

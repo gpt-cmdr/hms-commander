@@ -1,0 +1,71 @@
+name: JOSS paper
+
+# Checks the Journal of Open Source Software manuscript in paper/ and builds its
+# draft PDF with the Open Journals toolchain, so the author and reviewers can
+# read the rendered paper and its references on every paper change.
+on:
+  pull_request:
+    paths:
+      - 'paper/**'
+      - 'tests/test_joss_paper.py'
+      - 'hms_commander/__init__.py'
+      - 'pyproject.toml'
+      - '.github/workflows/draft-pdf.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'paper/**'
+      - 'tests/test_joss_paper.py'
+      - 'hms_commander/__init__.py'
+      - 'pyproject.toml'
+      - '.github/workflows/draft-pdf.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: joss-paper-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  paper:
+    name: Paper checks and draft PDF
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      HMS_COMMANDER_TEST_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      # Front matter, ORCID checksum, citation cross-references, word count,
+      # and every class and method the paper names (tests/test_joss_paper.py).
+      # The figure check renders the diagram in memory and fails on any text
+      # overlap or a committed PNG of the wrong size; raster bytes are not
+      # compared, because they differ between platforms and Matplotlib releases.
+      - name: Check manuscript and architecture figure
+        run: |
+          python -m pip install -e . pytest pyyaml matplotlib
+          python -m pytest -p no:cacheprovider tests/test_joss_paper.py -q
+          python paper/figures/generate_architecture.py --check
+
+      - name: Build draft PDF
+        uses: openjournals/openjournals-draft-action@af22ceb4b8f9eff6b3a13c05747ccc2f573cf2e6 # master
+        with:
+          journal: joss
+          paper-path: paper/paper.md
+
+      - name: Upload draft PDF
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper
+          path: paper/paper.pdf
+          if-no-files-found: error

@@ -5,6 +5,7 @@ Provides methods for writing gridded precipitation data to DSS format
 using HEC Monolith libraries, following the pattern discovered in HEC-Vortex.
 
 This module enables conversion of AORC NetCDF data to HMS-compatible DSS grids.
+See ``THIRD_PARTY_NOTICES.md`` for the upstream license notices.
 
 Classes:
     HmsDssGrid: Static class for DSS grid writing operations
@@ -137,12 +138,12 @@ class HmsDssGrid:
         The engine's flush policy on the methods that write, passed through
         unchanged. ``None`` (default) states nothing, so the installed engine's own
         default applies; that default can change between engine releases. In
-        ras-commander-fast-dss 0.1.2 the modes are ``"end"`` (default; ``True``),
+        ras-commander-fast-dss 0.1.2 to 0.3.0 the modes are ``"end"`` (default; ``True``),
         ``"step"`` and ``"none"`` (``False``); a call that stores several records
         flushes once, after its last record, under ``"end"``.
 
     Threads:
-        In ras-commander-fast-dss 0.1.2, ``import_gridded``, ``import_arrays`` and
+        In ras-commander-fast-dss 0.1.2 and later, ``import_gridded``, ``import_arrays`` and
         ``import_zarr`` use every core by default (``threads=None``). The records
         (cell values, grid metadata and pathnames) do not depend on the count, but
         the file bytes can differ, because DSS stores each record's write time.

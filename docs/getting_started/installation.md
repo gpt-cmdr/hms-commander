@@ -4,7 +4,7 @@ HMS Commander can be installed via pip or from source for development.
 
 ## Requirements
 
-- **Python**: 3.10 or higher
+- **Python**: 3.11.5 or higher
 - **Operating System**: Windows (required for HEC-HMS integration)
 - **HEC-HMS**: Version 3.3+ or 4.4.1+ installed on your system
 
@@ -26,7 +26,7 @@ This includes:
 - DSS reads and writes through the native engine
   [ras-commander-fast-dss](https://pypi.org/project/ras-commander-fast-dss/), the default
   DSS backend. No Java is needed. pip installs it on CPython for Windows x86_64, Linux
-  x86_64/aarch64 and macOS (macOS wheels from engine 0.1.3). See
+  x86_64/aarch64 and macOS arm64/x86_64 (engine 0.3.0 or later on macOS). See
   [Native DSS Backend](../user_guide/dss_native_backend.md).
 
 ### With DSS Support (Java backend)
@@ -44,6 +44,21 @@ Additional packages:
 
 The Java backend is used only when selected, or by default where the engine is not
 installed (for example PyPy or an unsupported platform).
+
+### Terrain Preprocessing (TauDEM)
+
+`HmsTauDEM` runs external TauDEM programs. **taudem-fast**, the default engine
+for the tools it ports (pitremove, d8flowdir, aread8, threshold, streamnet,
+dinfflowdir, areadinf), installs with hms-commander on Windows x64 and Linux
+x86_64 ([`taudem-fast` on PyPI](https://pypi.org/project/taudem-fast/)). It runs
+each tool in one multithreaded process and needs no MPI or `PATH` setup. On
+other platforms, build it from [TauDEM-fast](https://github.com/gpt-cmdr/TauDEM-fast)
+and put it on `PATH` or set `TAUDEM_FAST_EXE`.
+
+Install C++ [TauDEM 5](https://hydrology.usu.edu/taudem/) as well for the steps
+taudem-fast does not port, such as MoveOutletsToStreams, GridNet and
+outlet-restricted StreamNet. MS-MPI is optional. See [HmsTauDEM](../api/hms_taudem.md)
+for engine selection.
 
 ## Installing from Source
 

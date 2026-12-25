@@ -382,3 +382,74 @@ def test_bootstrap_taudem_atlas14_project_converts_manual_metric_depths_to_inche
     assert atlas14_report["atlas14"]["depths_inches"] == pytest.approx(depths_inches)
     assert "     Depth: 0.861" in met_content
     assert "     Depth: 21.8694" not in met_content
+
+
+@pytest.mark.requires_gis
+def test_write_basin_scaffold_sizes_muskingum_steps_from_time_interval(
+    spring_creek_taudem_fixture_root,
+    tmp_path,
+    caplog,
+):
+    import logging
+
+    spec = HmsBasinBuilder.build_taudem_hms_spec(spring_creek_taudem_fixture_root)
+
+    legacy_path = tmp_path / "legacy.basin"
+    HmsBasinBuilder.write_basin_scaffold(spec=spec, basin_path=legacy_path, basin_name="Legacy")
+    legacy_steps = re.findall(r"Muskingum Steps: (\d+)", legacy_path.read_text(encoding="utf-8"))
+    assert legacy_steps and set(legacy_steps) == {"5"}
+
+    sized_path = tmp_path / "sized.basin"
+    with caplog.at_level(logging.WARNING):
+        HmsBasinBuilder.write_basin_scaffold(
+            spec=spec,
+            basin_path=sized_path,
+            basin_name="Sized",
+            time_interval_minutes=5,
+        )
+    content = sized_path.read_text(encoding="utf-8")
+    pairs = re.findall(r"Muskingum K: ([\d.]+)\s+Muskingum x: ([\d.]+)\s+Muskingum Steps: (\d+)",
+                       content)
+    assert len(pairs) == 60
+    for k_text, x_text, n_text in pairs:
+        n_steps = int(n_text)
+        assert HmsBasinBuilder.MUSKINGUM_MIN_STEPS <= n_steps <= HmsBasinBuilder.MUSKINGUM_MAX_STEPS
+        k_sub = float(k_text) * 60.0 / n_steps
+        x = float(x_text)
+        assert 2.0 * k_sub * x <= 5.0 + 1e-9 <= 2.0 * k_sub * (1.0 - x) + 2e-9
+    # The scaffold's 5-minute minimum lag is shorter than dt / 0.29.
+    assert "0.29 x SCS lag" in caplog.text
+
+
+def test_clone_placeholder_control_syncs_time_interval_and_bootstrap_validates_early(tmp_path):
+    template_ctrl = tmp_path / "template.control"
+    template_ctrl.write_text(
+        "Control: Template\n"
+        "     Start Date: 1 January 2000\n"
+        "     Time Interval: 60\n"
+        "End:\n",
+        encoding="utf-8",
+    )
+    kept = tmp_path / "kept.control"
+    HmsBasinBuilder._clone_placeholder_control(template_ctrl, kept, "Kept")
+    assert "     Time Interval: 60\n" in kept.read_text(encoding="utf-8")
+
+    synced = tmp_path / "synced.control"
+    HmsBasinBuilder._clone_placeholder_control(template_ctrl, synced, "Synced", time_interval_minutes=5)
+    assert "     Time Interval: 5\n" in synced.read_text(encoding="utf-8")
+
+    template_dir = tmp_path / "tpl_proj"
+    template_dir.mkdir()
+    out_dir = tmp_path / "out_proj"
+    with pytest.raises(ValueError, match="time_interval_minutes must be positive and finite"):
+        HmsBasinBuilder.bootstrap_taudem_project(
+            spec={},
+            template_project_dir=template_dir,
+            output_dir=out_dir,
+            basin_name="B",
+            met_name="M",
+            control_name="C",
+            run_name="R",
+            time_interval_minutes=0,
+        )
+    assert not out_dir.exists()

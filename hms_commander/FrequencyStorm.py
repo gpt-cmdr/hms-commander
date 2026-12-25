@@ -153,6 +153,8 @@ class FrequencyStorm:
             peak_position_pct: Percent of duration before peak (default: 67)
                 - Default: 67% (HCFCD M3 standard)
                 - HMS options: 25%, 33%, 50%, 67%, 75%
+                - Other positions rearrange the same blocks around the new
+                  peak, so every nested sub-duration depth is preserved
 
         Returns:
             pd.DataFrame with columns:
@@ -206,7 +208,7 @@ class FrequencyStorm:
 
         # Handle peak position shift if different from 67%
         if abs(peak_position_pct - 67.0) > 0.5:
-            pattern = FrequencyStorm._shift_peak(pattern, 67.0, peak_position_pct)
+            pattern = shift_incremental_peak(pattern, peak_position_pct)
 
         # Scale to total depth
         incremental = pattern * total_depth_inches
@@ -223,13 +225,6 @@ class FrequencyStorm:
     ) -> np.ndarray:
         """Resample pattern to different number of intervals."""
         return resample_incremental_pattern(pattern, target_intervals, source_intervals)
-
-    @staticmethod
-    def _shift_peak(
-        pattern: np.ndarray, current_peak_pct: float, target_peak_pct: float
-    ) -> np.ndarray:
-        """Shift the peak position of the pattern."""
-        return shift_incremental_peak(pattern, current_peak_pct, target_peak_pct)
 
     @staticmethod
     @log_call

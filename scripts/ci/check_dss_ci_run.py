@@ -5,7 +5,7 @@ skip cleanly. This check reads the pytest JUnit report and requires:
 
 - no failures or errors;
 - the selected backend (``HMS_COMMANDER_DSS_BACKEND``) to be the one ``HmsDss`` reports;
-- the native engine to import, at the version the ``dss`` extra requires;
+- the native engine to import, at a version hms-commander requires;
 - at least the given number of *passed* tests in each named test module.
 
 Usage:
@@ -71,8 +71,8 @@ def main(argv=None):
         import ras_commander_fast_dss  # noqa: F401  (the wheel must import, not just exist)
         print(f"ras-commander-fast-dss {engine} imports")
         from packaging.version import Version
-        if not Version("0.1.2") <= Version(engine) < Version("0.2"):
-            problems.append(f"engine {engine} is outside >=0.1.2,<0.2")
+        if not Version("0.1.2") <= Version(engine) < Version("0.4"):
+            problems.append(f"engine {engine} is outside >=0.1.2,<0.4")
     except (PackageNotFoundError, ImportError) as exc:
         problems.append(f"the native engine does not import: {exc!r}")
 

@@ -8,6 +8,7 @@ All methods are static and designed to be used without instantiation.
 """
 
 import re
+from math import isfinite
 from numbers import Integral, Real
 from pathlib import Path
 from typing import Dict, List, Optional, Union, Any, Tuple
@@ -193,7 +194,12 @@ class HmsBasin:
             hms_object: Optional HmsPrj instance
 
         Returns:
-            Dictionary of loss parameters (varies by method type)
+            Dictionary of loss parameters present in the subbasin. The
+            ``constant_rate`` value comes from ``Constant Loss Rate`` when
+            present, or ``Constant Rate`` otherwise.
+
+        Raises:
+            ValueError: If the subbasin is missing or a value is nonnumeric.
 
         Example:
             >>> params = HmsBasin.get_loss_parameters("model.basin", "Subbasin-1")
@@ -217,8 +223,9 @@ class HmsBasin:
             params['initial_deficit'] = float(attrs['Initial Deficit'])
         if 'Maximum Deficit' in attrs:
             params['maximum_deficit'] = float(attrs['Maximum Deficit'])
-        if 'Constant Rate' in attrs:
-            params['constant_rate'] = float(attrs['Constant Rate'])
+        rate_key = HmsFileParser.basin_parameter_key(attrs, 'Constant Rate')
+        if rate_key in attrs:
+            params['constant_rate'] = float(attrs[rate_key])
         if 'Percolation Rate' in attrs:
             params['percolation_rate'] = float(attrs['Percolation Rate'])
         if 'Percent Impervious Area' in attrs:
@@ -256,7 +263,10 @@ class HmsBasin:
         hms_object=None
     ) -> bool:
         """
-        Set loss method parameters for a specific subbasin.
+        Update existing loss parameters in the basin model file without a backup.
+
+        Each supplied value must have a corresponding key in the subbasin.
+        The method preserves the file's rate key and skips equal numeric values.
 
         Args:
             basin_path: Path to the .basin file
@@ -270,7 +280,12 @@ class HmsBasin:
             hms_object: Optional HmsPrj instance
 
         Returns:
-            True if successful
+            True if the requested values match the file, including unchanged values.
+
+        Raises:
+            ValueError: If the subbasin or a requested parameter is missing,
+                a value is nonfinite, or an edit is ambiguous or cannot be applied.
+            OSError: If the saved values do not match the request.
 
         Example:
             >>> HmsBasin.set_loss_parameters(
@@ -281,62 +296,49 @@ class HmsBasin:
         basin_path = Path(basin_path)
         content = HmsBasin._read_basin_file(basin_path)
 
-        # Find the subbasin block
-        pattern = rf'(Subbasin:\s*{re.escape(subbasin_name)}\s*\n)(.*?)(End:)'
-        match = re.search(pattern, content, re.DOTALL | re.IGNORECASE)
-
+        match, _, block, _ = HmsFileParser.find_block(content, 'Subbasin', subbasin_name)
         if not match:
             raise ValueError(f"Subbasin '{subbasin_name}' not found in basin file")
 
-        block_content = match.group(2)
-        modified = False
-
-        # Update parameters
-        if initial_deficit is not None:
-            block_content, changed = HmsBasin._update_parameter(
-                block_content, 'Initial Deficit', initial_deficit
+        attrs = HmsFileParser._parse_attribute_block(block)
+        requested = {
+            'initial_deficit': initial_deficit,
+            'maximum_deficit': maximum_deficit,
+            'constant_rate': constant_rate,
+            'percolation_rate': percolation_rate,
+            'percent_impervious': percent_impervious,
+            'curve_number': curve_number,
+        }
+        expected = {}
+        for parameter, value in requested.items():
+            if value is None:
+                continue
+            key = HmsFileParser.basin_parameter_key(
+                attrs, LOSS_PARAM_REVERSE_MAP[parameter]
             )
-            modified = modified or changed
+            value = float(value)
+            if not isfinite(value):
+                raise ValueError(f"Expected a finite value for '{parameter}'")
+            expected[key] = value
+            try:
+                block, _ = HmsBasin._update_parameter(block, attrs, key, value)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Cannot set '{parameter}' in subbasin '{subbasin_name}'. {exc}"
+                ) from exc
 
-        if maximum_deficit is not None:
-            block_content, changed = HmsBasin._update_parameter(
-                block_content, 'Maximum Deficit', maximum_deficit
-            )
-            modified = modified or changed
+        if block == match.group(2):
+            return True
 
-        if constant_rate is not None:
-            block_content, changed = HmsBasin._update_parameter(
-                block_content, 'Constant Rate', constant_rate
-            )
-            modified = modified or changed
-
-        if percolation_rate is not None:
-            block_content, changed = HmsBasin._update_parameter(
-                block_content, 'Percolation Rate', percolation_rate
-            )
-            modified = modified or changed
-
-        if percent_impervious is not None:
-            block_content, changed = HmsBasin._update_parameter(
-                block_content, 'Percent Impervious Area', percent_impervious
-            )
-            modified = modified or changed
-
-        if curve_number is not None:
-            block_content, changed = HmsBasin._update_parameter(
-                block_content, 'Curve Number', curve_number
-            )
-            modified = modified or changed
-
-        if modified:
-            new_block = match.group(1) + block_content + match.group(3)
-            new_content = content[:match.start()] + new_block + content[match.end():]
-
-            with open(basin_path, 'w', encoding='utf-8') as f:
-                f.write(new_content)
-
-            logger.info(f"Updated loss parameters for subbasin '{subbasin_name}'")
-
+        updated = HmsFileParser.replace_block(content, match, block)
+        HmsFileParser.write_file(basin_path, updated)
+        saved = HmsBasin._read_basin_file(basin_path)
+        _, _, saved_block, _ = HmsFileParser.find_block(saved, 'Subbasin', subbasin_name)
+        actual = HmsFileParser._parse_attribute_block(saved_block)
+        for key, value in expected.items():
+            if HmsFileParser.to_numeric(actual.get(key)) != value:
+                raise OSError(f"Could not verify '{key}' in subbasin '{subbasin_name}'")
+        logger.info(f"Updated loss parameters for subbasin '{subbasin_name}'")
         return True
 
     @staticmethod
@@ -1178,9 +1180,9 @@ class HmsBasin:
         """
         Set loss parameters for multiple subbasins from a DataFrame.
 
-        Only non-NaN values in the DataFrame are written. NaN columns are
-        skipped, making it safe to pass a DataFrame from get_all_loss_parameters()
-        with selective edits.
+        The method skips missing DataFrame values and preserves each subbasin's
+        rate key. It reports absent fields and ambiguous rates in ``warnings``
+        and continues with the other edits.
 
         Args:
             basin_path: Path to the .basin file
@@ -1191,6 +1193,9 @@ class HmsBasin:
         Returns:
             Summary dict with keys: elements_modified, parameters_changed,
             elements_not_found, warnings, backup_path
+
+        Raises:
+            ValueError: If the DataFrame has no ``name`` column.
 
         Example:
             >>> df = HmsBasin.get_all_loss_parameters("model.basin")
@@ -1516,7 +1521,7 @@ class HmsBasin:
             if element_type == "Subbasin":
                 record['area'] = HmsFileParser.to_numeric(attrs.get('Area'))
             for hms_key, col_name in param_map.items():
-                raw_val = attrs.get(hms_key)
+                raw_val = attrs.get(HmsFileParser.basin_parameter_key(attrs, hms_key))
                 if raw_val is not None:
                     record[col_name] = HmsFileParser.to_numeric(raw_val)
                 # Leave absent keys out — they become NaN in DataFrame
@@ -1609,30 +1614,18 @@ class HmsBasin:
             block_body = match.group(3)  # The content between header and End:
             element_modified = False
 
-            for hms_key, new_value in updates.items():
-                # Check if old value differs from new value
-                old_raw = attrs.get(hms_key)
-                if old_raw is not None:
-                    old_numeric = HmsFileParser.to_numeric(old_raw)
-                    try:
-                        if float(old_numeric) == float(new_value):
-                            continue  # Skip — value unchanged
-                    except (ValueError, TypeError):
-                        if str(new_value) == old_raw:
-                            continue  # Skip — string value unchanged
-
-                updated_body, changed = HmsFileParser.update_parameter(
-                    block_body, hms_key, new_value
-                )
+            for mapped_key, new_value in updates.items():
+                key = HmsFileParser.basin_parameter_key(attrs, mapped_key)
+                try:
+                    block_body, changed = HmsBasin._update_parameter(
+                        block_body, attrs, key, new_value
+                    )
+                except ValueError as exc:
+                    summary['warnings'].append(f"{exc} in {element_type} '{name}', skipped")
+                    continue
                 if changed:
-                    block_body = updated_body
                     summary['parameters_changed'] += 1
                     element_modified = True
-                elif old_raw is None:
-                    # Parameter absent from file — warn caller
-                    summary['warnings'].append(
-                        f"Parameter '{hms_key}' not found in {element_type} '{name}', skipped"
-                    )
 
             if element_modified:
                 # Reconstruct the full block: header + body + End:
@@ -1654,7 +1647,8 @@ class HmsBasin:
             )
 
         # Write modified content
-        HmsFileParser.write_file(basin_path, content)
+        if summary['parameters_changed']:
+            HmsFileParser.write_file(basin_path, content)
         logger.info(
             f"Updated {summary['elements_modified']} {element_type}s, "
             f"{summary['parameters_changed']} parameters changed"
@@ -1684,16 +1678,34 @@ class HmsBasin:
     @staticmethod
     def _update_parameter(
         block_content: str,
+        attrs: Dict[str, str],
         param_name: str,
         new_value: Union[float, int, str]
     ) -> Tuple[str, bool]:
-        """
-        Update a parameter value in a block of content.
+        """Stage one edit, distinguishing invalid requests from unchanged values."""
+        if param_name not in attrs:
+            raise ValueError(f"Parameter '{param_name}' not found")
+        if param_name in ('Constant Rate', 'Constant Loss Rate'):
+            # Duplicate keys collapse into one entry in the parsed attributes.
+            rates = re.findall(
+                r'^[ \t]*Constant (?:Loss )?Rate[ \t]*:', block_content, re.MULTILINE
+            )
+            if len(rates) != 1:
+                raise ValueError("Multiple constant loss rates found")
 
-        Returns:
-            Tuple of (modified content, whether change was made)
-        """
-        return HmsFileParser.update_parameter(block_content, param_name, new_value)
+            if not attrs[param_name].strip():
+                raise ValueError(f"Empty constant loss rate for '{param_name}'")
+
+        old_value = HmsFileParser.to_numeric(attrs[param_name])
+        numeric = HmsFileParser.to_numeric(new_value)
+        if isinstance(numeric, float) and not isfinite(numeric):
+            raise ValueError(f"Expected a finite value for '{param_name}'")
+        if old_value == numeric:
+            return block_content, False
+        updated, matched = HmsFileParser.update_parameter(block_content, param_name, new_value)
+        if not matched:
+            raise ValueError(f"Cannot update empty or invalid parameter '{param_name}'")
+        return updated, True
 
     @staticmethod
     @log_call

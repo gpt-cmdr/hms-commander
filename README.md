@@ -13,7 +13,7 @@
 
 [![PyPI version](https://badge.fury.io/py/hms-commander.svg)](https://pypi.org/project/hms-commander/)
 [![Documentation Status](https://img.shields.io/badge/docs-rascommander.info%2Fhms-1a365d)](https://rascommander.info/hms/)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11.5+](https://img.shields.io/badge/python-3.11.5+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 **[📖 Full Documentation](https://rascommander.info/hms/)** | **[CLB Engineering](https://clbengineering.com/)**
@@ -99,7 +99,9 @@ See [CHANGELOG.md](CHANGELOG.md) for complete migration guide.
 The repo now includes a full Spring Creek benchmark path for:
 
 - gauge-first study packaging and report/data-gap regeneration
-- direct TauDEM preprocessing and delineation manifests
+- direct TauDEM preprocessing and delineation manifests, running the ported tools on
+  [taudem-fast](https://github.com/gpt-cmdr/TauDEM-fast) by default and the rest on C++
+  TauDEM ([engine selection](docs/api/hms_taudem.md))
 - watershed verification and boundary handoff selection
 - TauDEM-to-HMS basin/scaffold assembly with SQLite geometry
 - clone-first HEC-HMS parser-of-record round-trip validation
@@ -284,7 +286,7 @@ HmsDss.extract_hms_results("results.dss", result_type="flow")
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.11.5+
 - pandas, numpy, tqdm, requests
 
 ### Optional
@@ -311,6 +313,8 @@ HmsDss.extract_hms_results("results.dss", result_type="flow")
 ## License
 
 This software is released under the MIT license. HMS Commander is a free and open-source project of [CLB Engineering Corporation](https://clbengineering.com/).
+
+See [Third-party notices](THIRD_PARTY_NOTICES.md) for upstream copyright and license information.
 
 ## Contact
 

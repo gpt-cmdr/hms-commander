@@ -2,7 +2,8 @@
 HEC Monolith Downloader for hms-commander
 
 Downloads HEC Monolith JARs and native libraries from HEC Nexus repository
-for DSS file operations. Based on dssrip2's approach.
+for DSS file operations. The dependency list follows dssrip2's requirements.
+See ``THIRD_PARTY_NOTICES.md`` for the upstream license notices.
 
 Library storage: ~/.hms-commander/dss/
 """
