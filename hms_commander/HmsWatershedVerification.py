@@ -10,15 +10,21 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
+from math import isclose
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Union
 
 from .Decorators import log_call
 from .LoggingConfig import get_logger
 from ._spatial import (
+    attach_crs,
+    ground_distance,
+    is_located,
     json_default,
     load_vector,
+    on_ground,
     polygonize_watershed_raster,
+    reproject,
     resolve_crs,
     single_geometry,
     write_json,
@@ -34,7 +40,17 @@ except PackageNotFoundError:  # pragma: no cover - fallback for source-only runs
 
 
 class HmsWatershedVerification:
-    """Static helpers for TauDEM boundary verification and QA figures."""
+    """Static helpers for TauDEM boundary verification and QA figures.
+
+    Shapes are compared in the CRS of the reference boundary, and reported coordinates are in it.
+    Areas, lengths and distances are measured on the ellipsoid of that CRS, whatever its unit is. If it
+    is only a local CRS, its unit is converted to meters. Without an original outlet, ``snap_distance_m``
+    is the attribute ``Dist_moved`` as it is.
+
+    Beside a reference with a real CRS, a watershed without one needs ``fallback_crs``. Outlets and streams
+    without one are read in the CRS of the reference. If the watershed has other coordinates in its own CRS,
+    they could be in either, and the methods raise ``ValueError`` unless ``fallback_crs`` is that CRS.
+    """
 
     @staticmethod
     def _utc_now() -> str:
@@ -164,7 +180,7 @@ class HmsWatershedVerification:
 
         streams_projected = streams_gdf.to_crs(verification_crs)
         feature_count = int(len(streams_projected))
-        total_length_m = float(streams_projected.geometry.length.sum())
+        total_length_m = float(on_ground(streams_projected.geometry, verification_crs).length.sum())
         order_column = None
         for candidate in ("strmOrder", "stream_order", "order", "ORD"):
             if candidate in streams_projected.columns:
@@ -212,7 +228,7 @@ class HmsWatershedVerification:
                 "inside_taudem_boundary": bool(taudem_geometry.covers(snapped_point)),
             }
             if original_metrics is not None and original_point is not None:
-                snap_distance_m = round(float(original_point.distance(snapped_point)), 3)
+                snap_distance_m = round(ground_distance(original_point, snapped_point, verification_crs), 3)
             elif "Dist_moved" in snapped_outlet_gdf.columns:
                 moved_value = snapped_outlet_gdf["Dist_moved"].iloc[0]
                 if moved_value is not None and float(moved_value) >= 0:
@@ -239,13 +255,13 @@ class HmsWatershedVerification:
         return f"EPSG:{epsg}" if epsg is not None else str(resolved)
 
     @staticmethod
-    def _vector_dataset_summary(path: Path, resolved_gdf, verification_crs) -> Dict[str, Any]:
+    def _vector_dataset_summary(path: Path, resolved_gdf, verification_crs, site=None) -> Dict[str, Any]:
         """Summarize declared and resolved CRS details for a vector dataset."""
         deps = HmsWatershedVerification._check_dependencies()
         gpd = deps["gpd"]
 
         raw_gdf = gpd.read_file(path)
-        projected = resolved_gdf.to_crs(verification_crs)
+        projected = reproject(resolved_gdf, verification_crs, site)
         summary: Dict[str, Any] = {
             "path": str(path),
             "dataset_kind": "vector",
@@ -261,7 +277,7 @@ class HmsWatershedVerification:
         if len(projected) > 0 and projected.geometry.iloc[0] is not None:
             point_geom = projected.geometry.iloc[0]
             if point_geom.geom_type == "Point":
-                point_wgs84 = resolved_gdf.to_crs("EPSG:4326").geometry.iloc[0]
+                point_wgs84 = reproject(resolved_gdf, "EPSG:4326", site).geometry.iloc[0]
                 summary["first_point_in_verification_crs"] = {
                     "x": round(float(point_geom.x), 3),
                     "y": round(float(point_geom.y), 3),
@@ -278,6 +294,7 @@ class HmsWatershedVerification:
         verification_crs,
         *,
         fallback_crs: Optional[Any] = None,
+        site=None,
     ) -> Dict[str, Any]:
         """Summarize declared and resolved CRS details for a raster dataset."""
         deps = HmsWatershedVerification._check_dependencies()
@@ -286,14 +303,11 @@ class HmsWatershedVerification:
         box = deps["box"]
 
         with rasterio.open(path) as src:
-            resolved_crs = HmsWatershedVerification._resolve_crs(src.crs, fallback_crs or verification_crs)
+            resolved_crs = HmsWatershedVerification._resolve_crs(src.crs, fallback_crs)
             if resolved_crs is None:
                 raise ValueError(f"Could not determine CRS for raster dataset: {path}")
-            bounds_geometry = gpd.GeoDataFrame(
-                {"id": [1]},
-                geometry=[box(*src.bounds)],
-                crs=resolved_crs,
-            ).to_crs(verification_crs)
+            bounds = gpd.GeoDataFrame({"id": [1]}, geometry=[box(*src.bounds)], crs=resolve_crs(src.crs))
+            bounds_geometry = reproject(attach_crs(bounds, resolved_crs, path), verification_crs, site)
             return {
                 "path": str(path),
                 "dataset_kind": "raster",
@@ -305,6 +319,24 @@ class HmsWatershedVerification:
                     bounds_geometry.geometry.iloc[0].bounds
                 ),
             }
+
+    @staticmethod
+    def _load_watershed(raster_path, boundary_path, verification_crs, fallback_crs):
+        """Return the watershed, the same in the CRS of the reference, and the CRS for files without one.
+
+        They may belong to the reference boundary or to the TauDEM run. That makes no difference if the
+        watershed has the same coordinates in both CRSs. If not, only ``fallback_crs`` can tell, else it is None.
+        """
+        path, load = (boundary_path, load_vector) if raster_path is None else (raster_path, polygonize_watershed_raster)
+        located = is_located(verification_crs)
+        taudem_gdf = load(path, fallback_crs if located else verification_crs)
+        if located and not is_located(taudem_gdf.crs):
+            raise ValueError(f"{path} has only the local CRS {taudem_gdf.crs.name}. Pass its real CRS as fallback_crs.")
+        projected = reproject(taudem_gdf, verification_crs)
+        pairs = zip(taudem_gdf.total_bounds, projected.total_bounds)
+        if all(isclose(own, other, rel_tol=1e-7, abs_tol=1e-6) for own, other in pairs):
+            return taudem_gdf, projected, verification_crs
+        return taudem_gdf, projected, taudem_gdf.crs if taudem_gdf.crs == fallback_crs else None
 
     @staticmethod
     def _build_verification_context(
@@ -327,45 +359,31 @@ class HmsWatershedVerification:
         if verification_crs is None:
             raise ValueError("Could not determine a projected CRS for verification")
 
-        reference_geometry = HmsWatershedVerification._single_geometry(reference_gdf.to_crs(verification_crs))
+        reference_geometry = HmsWatershedVerification._single_geometry(reference_gdf)
 
         if taudem_watershed_raster_path is not None:
             taudem_watershed_raster_path = Path(taudem_watershed_raster_path)
-            taudem_gdf = HmsWatershedVerification._polygonize_watershed_raster(
-                taudem_watershed_raster_path,
-                fallback_crs=verification_crs,
-            )
             taudem_source_path = taudem_watershed_raster_path
             taudem_source_type = "watershed_raster"
         else:
             taudem_boundary_path = Path(taudem_boundary_path)
-            taudem_gdf = HmsWatershedVerification._load_vector(
-                taudem_boundary_path,
-                fallback_crs=verification_crs,
-            )
             taudem_source_path = taudem_boundary_path
             taudem_source_type = "boundary_vector"
 
-        taudem_geometry = HmsWatershedVerification._single_geometry(taudem_gdf.to_crs(verification_crs))
+        taudem_gdf, taudem_projected, shared_crs = HmsWatershedVerification._load_watershed(
+            taudem_watershed_raster_path, taudem_boundary_path, verification_crs, fallback_crs
+        )
+        taudem_geometry = HmsWatershedVerification._single_geometry(taudem_projected)
 
         original_outlet_path = Path(original_outlet_path) if original_outlet_path else None
         snapped_outlet_path = Path(snapped_outlet_path) if snapped_outlet_path else None
         stream_network_path = Path(stream_network_path) if stream_network_path else None
 
-        original_outlet_gdf = (
-            HmsWatershedVerification._load_vector(original_outlet_path, fallback_crs=verification_crs)
-            if original_outlet_path
+        original_outlet_gdf, snapped_outlet_gdf, streams_gdf = (
+            reproject(HmsWatershedVerification._load_vector(path, shared_crs), verification_crs, taudem_gdf)
+            if path
             else None
-        )
-        snapped_outlet_gdf = (
-            HmsWatershedVerification._load_vector(snapped_outlet_path, fallback_crs=verification_crs)
-            if snapped_outlet_path
-            else None
-        )
-        streams_gdf = (
-            HmsWatershedVerification._load_vector(stream_network_path, fallback_crs=verification_crs)
-            if stream_network_path
-            else None
+            for path in (original_outlet_path, snapped_outlet_path, stream_network_path)
         )
 
         return {
@@ -387,6 +405,7 @@ class HmsWatershedVerification:
             "stream_network_path": stream_network_path,
             "streams_gdf": streams_gdf,
             "verification_crs": verification_crs,
+            "shared_crs": shared_crs,
         }
 
     @staticmethod
@@ -457,8 +476,11 @@ class HmsWatershedVerification:
         taudem_geometry = context["taudem_geometry"]
         verification_crs = context["verification_crs"]
 
-        reference_area_m2 = float(reference_geometry.area)
-        taudem_area_m2 = float(taudem_geometry.area)
+        def ground_area(geometry) -> float:
+            return float(on_ground([geometry], verification_crs).area.sum())
+
+        reference_area_m2 = ground_area(reference_geometry)
+        taudem_area_m2 = ground_area(taudem_geometry)
         absolute_difference_m2 = abs(taudem_area_m2 - reference_area_m2)
         signed_difference_m2 = taudem_area_m2 - reference_area_m2
         percent_difference = (signed_difference_m2 / reference_area_m2 * 100.0) if reference_area_m2 else None
@@ -468,8 +490,8 @@ class HmsWatershedVerification:
         union = reference_geometry.union(taudem_geometry)
         false_negative = reference_geometry.difference(taudem_geometry)
         false_positive = taudem_geometry.difference(reference_geometry)
-        intersection_area_m2 = float(intersection.area)
-        union_area_m2 = float(union.area)
+        intersection_area_m2 = ground_area(intersection)
+        union_area_m2 = ground_area(union)
 
         outlet_metrics = HmsWatershedVerification._point_metrics(
             context["original_outlet_gdf"],
@@ -509,8 +531,8 @@ class HmsWatershedVerification:
                 "taudem_coverage_ratio": (
                     round(intersection_area_m2 / taudem_area_m2, 6) if taudem_area_m2 else None
                 ),
-                "false_negative_area_sqkm": round(float(false_negative.area) / 1_000_000.0, 6),
-                "false_positive_area_sqkm": round(float(false_positive.area) / 1_000_000.0, 6),
+                "false_negative_area_sqkm": round(ground_area(false_negative) / 1_000_000.0, 6),
+                "false_positive_area_sqkm": round(ground_area(false_positive) / 1_000_000.0, 6),
             },
             "outlet": outlet_metrics,
             "stream_network": stream_metrics,
@@ -541,7 +563,7 @@ class HmsWatershedVerification:
 
         candidate_records = []
         for index, point in enumerate(candidates, start=1):
-            distance_to_seed = float(point.distance(seed_point)) if seed_point is not None else None
+            distance_to_seed = ground_distance(point, seed_point, verification_crs) if seed_point is not None else None
             candidate_records.append(
                 {
                     "candidate_index": index,
@@ -605,21 +627,15 @@ class HmsWatershedVerification:
         if verification_crs is None:
             raise ValueError("Could not determine a projected CRS for outlet derivation")
 
-        reference_geometry = HmsWatershedVerification._single_geometry(reference_gdf.to_crs(verification_crs))
+        reference_geometry = HmsWatershedVerification._single_geometry(reference_gdf)
         boundary_geometry = reference_geometry.boundary
         streams_gdf = HmsWatershedVerification._load_vector(stream_network_path, fallback_crs=verification_crs)
-        streams_projected = streams_gdf.to_crs(verification_crs)
-
-        order_column = HmsWatershedVerification._stream_order_column(streams_projected)
-        selected_stream_order = None
-        candidate_streams = streams_projected
-        if order_column is not None and len(streams_projected) > 0:
-            selected_stream_order = int(streams_projected[order_column].dropna().astype(int).max())
-            candidate_streams = streams_projected[streams_projected[order_column].astype(float) == selected_stream_order]
+        streams_projected = reproject(streams_gdf, verification_crs, reference_gdf)
 
         seed_point = None
         if seed_outlet_path is not None:
             seed_gdf = HmsWatershedVerification._load_vector(seed_outlet_path, fallback_crs=verification_crs)
+            seed_gdf = reproject(seed_gdf, verification_crs, reference_gdf)
             seed_point = HmsWatershedVerification._first_projected_point(seed_gdf, verification_crs)
 
         selection = HmsWatershedVerification._select_boundary_outlet(
@@ -743,14 +759,15 @@ class HmsWatershedVerification:
         if verification_crs is None:
             raise ValueError("Could not determine a projected CRS for TauDEM boundary outlet derivation")
 
-        taudem_geometry = HmsWatershedVerification._single_geometry(taudem_gdf.to_crs(verification_crs))
+        taudem_geometry = HmsWatershedVerification._single_geometry(taudem_gdf)
         boundary_geometry = taudem_geometry.boundary
         streams_gdf = HmsWatershedVerification._load_vector(stream_network_path, fallback_crs=verification_crs)
-        streams_projected = streams_gdf.to_crs(verification_crs)
+        streams_projected = reproject(streams_gdf, verification_crs, taudem_gdf)
 
         seed_point = None
         if seed_outlet_path is not None:
             seed_gdf = HmsWatershedVerification._load_vector(seed_outlet_path, fallback_crs=verification_crs)
+            seed_gdf = reproject(seed_gdf, verification_crs, taudem_gdf)
             seed_point = HmsWatershedVerification._first_projected_point(seed_gdf, verification_crs)
 
         selection = HmsWatershedVerification._select_boundary_outlet(
@@ -947,7 +964,7 @@ class HmsWatershedVerification:
     def _plot_reference_layers(ax, context: Mapping[str, Any], *, include_streams: bool = True):
         """Plot reference and TauDEM basin outlines plus optional stream network."""
         reference_gdf = context["reference_gdf"].to_crs(context["verification_crs"])
-        taudem_gdf = context["taudem_gdf"].to_crs(context["verification_crs"])
+        taudem_gdf = reproject(context["taudem_gdf"], context["verification_crs"])
 
         reference_gdf.boundary.plot(
             ax=ax,
@@ -1070,7 +1087,7 @@ class HmsWatershedVerification:
         return {"original_point": original_point, "snapped_point": snapped_point}
 
     @staticmethod
-    def _plot_point_to_point_connector(ax, point_a, point_b, color: str, label: str):
+    def _plot_point_to_point_connector(ax, point_a, point_b, color: str, label: str, crs):
         """Plot a connector between two points and annotate the distance."""
         if point_a is None or point_b is None:
             return None
@@ -1084,7 +1101,7 @@ class HmsWatershedVerification:
             alpha=0.95,
             zorder=7,
         )
-        distance_m = float(point_a.distance(point_b))
+        distance_m = ground_distance(point_a, point_b, crs)
         midpoint_x = (point_a.x + point_b.x) / 2.0
         midpoint_y = (point_a.y + point_b.y) / 2.0
         ax.annotate(
@@ -1100,7 +1117,7 @@ class HmsWatershedVerification:
         return distance_m
 
     @staticmethod
-    def _plot_distance_connector(ax, point, geometry, color: str, label: str):
+    def _plot_distance_connector(ax, point, geometry, color: str, label: str, crs):
         """Plot the nearest distance from an outlet point to a basin boundary."""
         deps = HmsWatershedVerification._check_dependencies()
         nearest_points = deps["nearest_points"]
@@ -1115,7 +1132,7 @@ class HmsWatershedVerification:
             alpha=0.95,
             zorder=7,
         )
-        distance_m = float(point.distance(nearest_on_boundary))
+        distance_m = ground_distance(point, geometry.boundary, crs)
         midpoint_x = (point.x + nearest_on_boundary.x) / 2.0
         midpoint_y = (point.y + nearest_on_boundary.y) / 2.0
         ax.annotate(
@@ -1278,6 +1295,7 @@ class HmsWatershedVerification:
                         context["reference_geometry"],
                         "#1f1f1f",
                         "To reference basin",
+                        context["verification_crs"],
                     )
                 )
             if not context["taudem_geometry"].covers(primary_point):
@@ -1288,6 +1306,7 @@ class HmsWatershedVerification:
                         context["taudem_geometry"],
                         "#cc5500",
                         "To TauDEM basin",
+                        context["verification_crs"],
                     )
                 )
 
@@ -1538,6 +1557,7 @@ class HmsWatershedVerification:
             original_point,
             "#7c3aed",
             f"Gauge to {outlet_label}",
+            context["verification_crs"],
         )
         HmsWatershedVerification._apply_plot_extent(axes[0], full_bounds, padding_ratio=0.04, min_padding=1000.0)
         HmsWatershedVerification._style_axis(axes[0], "Full buffered terrain and basin context")
@@ -1614,6 +1634,7 @@ class HmsWatershedVerification:
                     dem_bounds_geometry,
                     "#2563eb",
                     "To DEM extent",
+                    context["verification_crs"],
                 )
             )
         if primary_point is not None and not context["reference_geometry"].covers(primary_point):
@@ -1624,6 +1645,7 @@ class HmsWatershedVerification:
                     context["reference_geometry"],
                     "#1f1f1f",
                     "To reference basin",
+                    context["verification_crs"],
                 )
             )
         if primary_point is not None and not context["taudem_geometry"].covers(primary_point):
@@ -1634,6 +1656,7 @@ class HmsWatershedVerification:
                     context["taudem_geometry"],
                     "#cc5500",
                     "To TauDEM basin",
+                    context["verification_crs"],
                 )
             )
 
@@ -1807,8 +1830,7 @@ class HmsWatershedVerification:
         if verification_crs is None:
             raise ValueError("Could not determine a projected CRS for CRS audit")
 
-        reference_geometry = HmsWatershedVerification._single_geometry(reference_gdf.to_crs(verification_crs))
-        reference_geometry_wgs84 = HmsWatershedVerification._single_geometry(reference_gdf.to_crs("EPSG:4326"))
+        reference_geometry = HmsWatershedVerification._single_geometry(reference_gdf)
 
         datasets: Dict[str, Any] = {
             "reference_boundary": HmsWatershedVerification._vector_dataset_summary(
@@ -1830,34 +1852,24 @@ class HmsWatershedVerification:
             "gauge_point_path": str(Path(gauge_point_path)) if gauge_point_path is not None else None,
         }
 
+        shared_crs, site = verification_crs, reference_gdf
         taudem_geometry = None
         taudem_geometry_wgs84 = None
-        if taudem_watershed_raster_path is not None:
-            taudem_watershed_raster_path = Path(taudem_watershed_raster_path)
-            taudem_gdf = HmsWatershedVerification._polygonize_watershed_raster(
-                taudem_watershed_raster_path,
-                fallback_crs=verification_crs,
+        if taudem_watershed_raster_path is not None or taudem_boundary_path is not None:
+            site, taudem_projected, shared_crs = HmsWatershedVerification._load_watershed(
+                taudem_watershed_raster_path, taudem_boundary_path, verification_crs, fallback_crs
             )
-            taudem_geometry = HmsWatershedVerification._single_geometry(taudem_gdf.to_crs(verification_crs))
-            taudem_geometry_wgs84 = HmsWatershedVerification._single_geometry(taudem_gdf.to_crs("EPSG:4326"))
+            taudem_geometry = HmsWatershedVerification._single_geometry(taudem_projected)
+            taudem_geometry_wgs84 = HmsWatershedVerification._single_geometry(reproject(site, "EPSG:4326"))
+        if taudem_watershed_raster_path is not None:
             datasets["taudem_watershed"] = HmsWatershedVerification._raster_dataset_summary(
-                taudem_watershed_raster_path,
-                verification_crs,
-                fallback_crs=verification_crs,
+                Path(taudem_watershed_raster_path), verification_crs, fallback_crs=site.crs, site=site
             )
         elif taudem_boundary_path is not None:
-            taudem_boundary_path = Path(taudem_boundary_path)
-            taudem_gdf = HmsWatershedVerification._load_vector(
-                taudem_boundary_path,
-                fallback_crs=verification_crs,
-            )
-            taudem_geometry = HmsWatershedVerification._single_geometry(taudem_gdf.to_crs(verification_crs))
-            taudem_geometry_wgs84 = HmsWatershedVerification._single_geometry(taudem_gdf.to_crs("EPSG:4326"))
             datasets["taudem_boundary"] = HmsWatershedVerification._vector_dataset_summary(
-                taudem_boundary_path,
-                taudem_gdf,
-                verification_crs,
+                Path(taudem_boundary_path), site, verification_crs
             )
+        reference_geometry_wgs84 = HmsWatershedVerification._single_geometry(reproject(reference_gdf, "EPSG:4326", site))
 
         dem_bounds_geometry = None
         dem_bounds_geometry_wgs84 = None
@@ -1866,66 +1878,34 @@ class HmsWatershedVerification:
             datasets["dem"] = HmsWatershedVerification._raster_dataset_summary(
                 dem_path,
                 verification_crs,
-                fallback_crs=verification_crs,
+                fallback_crs=shared_crs,
+                site=site,
             )
             with rasterio.open(dem_path) as src:
-                dem_crs = HmsWatershedVerification._resolve_crs(src.crs, verification_crs)
+                dem_crs = HmsWatershedVerification._resolve_crs(src.crs, shared_crs)
                 dem_bounds_gdf = gpd.GeoDataFrame(
                     {"id": [1]},
                     geometry=[box(*src.bounds)],
                     crs=dem_crs,
                 )
-            dem_bounds_geometry = dem_bounds_gdf.to_crs(verification_crs).geometry.iloc[0]
-            dem_bounds_geometry_wgs84 = dem_bounds_gdf.to_crs("EPSG:4326").geometry.iloc[0]
+            dem_bounds_geometry = reproject(dem_bounds_gdf, verification_crs, site).geometry.iloc[0]
+            dem_bounds_geometry_wgs84 = reproject(dem_bounds_gdf, "EPSG:4326", site).geometry.iloc[0]
 
-        original_outlet_gdf = None
-        snapped_outlet_gdf = None
-        gauge_point_gdf = None
+        def add_layer(name, path):
+            """Load a point or stream file and add it to the report."""
+            if path is None:
+                return None
+            gdf = HmsWatershedVerification._load_vector(path, fallback_crs=shared_crs)
+            datasets[name] = HmsWatershedVerification._vector_dataset_summary(Path(path), gdf, verification_crs, site)
+            return gdf
 
-        if original_outlet_path is not None:
-            original_outlet_path = Path(original_outlet_path)
-            original_outlet_gdf = HmsWatershedVerification._load_vector(
-                original_outlet_path,
-                fallback_crs=verification_crs,
-            )
-            datasets["original_outlet"] = HmsWatershedVerification._vector_dataset_summary(
-                original_outlet_path,
-                original_outlet_gdf,
-                verification_crs,
-            )
-        if snapped_outlet_path is not None:
-            snapped_outlet_path = Path(snapped_outlet_path)
-            snapped_outlet_gdf = HmsWatershedVerification._load_vector(
-                snapped_outlet_path,
-                fallback_crs=verification_crs,
-            )
-            datasets["snapped_outlet"] = HmsWatershedVerification._vector_dataset_summary(
-                snapped_outlet_path,
-                snapped_outlet_gdf,
-                verification_crs,
-            )
-        if stream_network_path is not None:
-            stream_network_path = Path(stream_network_path)
-            streams_gdf = HmsWatershedVerification._load_vector(
-                stream_network_path,
-                fallback_crs=verification_crs,
-            )
-            datasets["stream_network"] = HmsWatershedVerification._vector_dataset_summary(
-                stream_network_path,
-                streams_gdf,
-                verification_crs,
-            )
-        if gauge_point_path is not None:
-            gauge_point_path = Path(gauge_point_path)
-            gauge_point_gdf = HmsWatershedVerification._load_vector(
-                gauge_point_path,
-                fallback_crs=verification_crs,
-            )
-            datasets["gauge_point"] = HmsWatershedVerification._vector_dataset_summary(
-                gauge_point_path,
-                gauge_point_gdf,
-                verification_crs,
-            )
+        original_outlet_gdf = add_layer("original_outlet", original_outlet_path)
+        snapped_outlet_gdf = add_layer("snapped_outlet", snapped_outlet_path)
+        add_layer("stream_network", stream_network_path)
+        gauge_point_gdf = add_layer("gauge_point", gauge_point_path)
+
+        def distance_m(first, second) -> float:
+            return round(ground_distance(first, second, verification_crs), 3)
 
         comparisons: Dict[str, Any] = {}
         original_point = None
@@ -1934,38 +1914,38 @@ class HmsWatershedVerification:
         gauge_point = None
 
         if original_outlet_gdf is not None and len(original_outlet_gdf) > 0:
-            original_point = original_outlet_gdf.to_crs(verification_crs).geometry.iloc[0]
-            original_point_wgs84 = original_outlet_gdf.to_crs("EPSG:4326").geometry.iloc[0]
+            original_point = reproject(original_outlet_gdf, verification_crs, site).geometry.iloc[0]
+            original_point_wgs84 = reproject(original_outlet_gdf, "EPSG:4326", site).geometry.iloc[0]
             comparisons["original_outlet_vs_reference_boundary"] = {
                 "inside_reference_boundary_verification_crs": bool(reference_geometry.covers(original_point)),
                 "inside_reference_boundary_wgs84": bool(reference_geometry_wgs84.covers(original_point_wgs84)),
-                "distance_to_reference_boundary_m": round(float(reference_geometry.distance(original_point)), 3),
+                "distance_to_reference_boundary_m": distance_m(reference_geometry, original_point),
             }
             if taudem_geometry is not None and taudem_geometry_wgs84 is not None:
                 comparisons["original_outlet_vs_taudem_boundary"] = {
                     "inside_taudem_boundary_verification_crs": bool(taudem_geometry.covers(original_point)),
                     "inside_taudem_boundary_wgs84": bool(taudem_geometry_wgs84.covers(original_point_wgs84)),
-                    "distance_to_taudem_boundary_m": round(float(taudem_geometry.distance(original_point)), 3),
+                    "distance_to_taudem_boundary_m": distance_m(taudem_geometry, original_point),
                 }
             if dem_bounds_geometry is not None and dem_bounds_geometry_wgs84 is not None:
                 comparisons["original_outlet_vs_dem_bounds"] = {
                     "inside_dem_bounds_verification_crs": bool(dem_bounds_geometry.covers(original_point)),
                     "inside_dem_bounds_wgs84": bool(dem_bounds_geometry_wgs84.covers(original_point_wgs84)),
-                    "distance_to_dem_bounds_m": round(float(dem_bounds_geometry.distance(original_point)), 3),
+                    "distance_to_dem_bounds_m": distance_m(dem_bounds_geometry, original_point),
                 }
 
         if snapped_outlet_gdf is not None and len(snapped_outlet_gdf) > 0:
-            snapped_point = snapped_outlet_gdf.to_crs(verification_crs).geometry.iloc[0]
+            snapped_point = reproject(snapped_outlet_gdf, verification_crs, site).geometry.iloc[0]
         if gauge_point_gdf is not None and len(gauge_point_gdf) > 0:
-            gauge_point = gauge_point_gdf.to_crs(verification_crs).geometry.iloc[0]
+            gauge_point = reproject(gauge_point_gdf, verification_crs, site).geometry.iloc[0]
 
         if original_point is not None and snapped_point is not None:
             comparisons["original_vs_snapped_outlet"] = {
-                "distance_m": round(float(original_point.distance(snapped_point)), 3),
+                "distance_m": distance_m(original_point, snapped_point),
             }
         if original_point is not None and gauge_point is not None:
             comparisons["original_outlet_vs_gauge_point"] = {
-                "distance_m": round(float(original_point.distance(gauge_point)), 3),
+                "distance_m": distance_m(original_point, gauge_point),
             }
 
         payload = {
@@ -2048,22 +2028,22 @@ class HmsWatershedVerification:
         rasterio = deps["rasterio"]
         box = deps["box"]
 
-        verification_crs = context["verification_crs"]
+        verification_crs, shared_crs, site = context["verification_crs"], context["shared_crs"], context["taudem_gdf"]
         gauge_point = None
         if gauge_point_path is not None:
-            gauge_gdf = HmsWatershedVerification._load_vector(gauge_point_path, fallback_crs=verification_crs)
-            gauge_point = gauge_gdf.to_crs(verification_crs).geometry.iloc[0]
+            gauge_gdf = HmsWatershedVerification._load_vector(gauge_point_path, fallback_crs=shared_crs)
+            gauge_point = reproject(gauge_gdf, verification_crs, site).geometry.iloc[0]
 
         dem_bounds_geometry = None
         if dem_path is not None:
             with rasterio.open(dem_path) as src:
-                dem_crs = HmsWatershedVerification._resolve_crs(src.crs, verification_crs)
+                dem_crs = HmsWatershedVerification._resolve_crs(src.crs, shared_crs)
                 dem_bounds_gdf = gpd.GeoDataFrame(
                     {"id": [1]},
                     geometry=[box(*src.bounds)],
                     crs=dem_crs,
                 )
-            dem_bounds_geometry = dem_bounds_gdf.to_crs(verification_crs).geometry.iloc[0]
+            dem_bounds_geometry = reproject(dem_bounds_gdf, verification_crs, site).geometry.iloc[0]
 
         output_path = Path(output_path)
         figure_artifact = HmsWatershedVerification._create_crs_alignment_context_figure(
