@@ -20,7 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   finite, stays in the rivers GeoJSON with its properties, but with a null geometry, a null length and the
   reason. Before, such a river stopped the export, was written as an invalid line of length 0, or put `NaN`
   into the file, which other programs then could not read at all. As before, the export writes straight
-  into its target, so a disk that fills up meanwhile leaves an incomplete file.
+  into its target, so a disk that fills up meanwhile leaves an incomplete file. Two exports to the same file at the
+  same time can also damage it, as before: run them one after the other.
 
 ### Fixed
 
