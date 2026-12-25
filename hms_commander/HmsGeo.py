@@ -8,6 +8,8 @@ All methods in this class are static and designed to be used without instantiati
 """
 
 import json
+import math
+from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Tuple, Any, Optional, Union
 
@@ -116,7 +118,7 @@ class HmsGeo:
         maxy = max(y_coords)
 
         logger.info(f"Project bounds: ({minx:.1f}, {miny:.1f}) to ({maxx:.1f}, {maxy:.1f})")
-        logger.info(f"  Extent: {maxx - minx:.1f} x {maxy - miny:.1f} feet")
+        logger.info(f"  Extent: {maxx - minx:.1f} x {maxy - miny:.1f} map units")
 
         return (minx, miny, maxx, maxy)
 
@@ -579,6 +581,7 @@ class HmsGeo:
         }
 
     @staticmethod
+    @log_call
     def create_geojson_subbasins(subbasins: Dict[str, Dict[str, Any]],
                                  output_path: Union[str, Path],
                                  crs_epsg: Optional[str] = None) -> None:
@@ -588,11 +591,12 @@ class HmsGeo:
         Args:
             subbasins: Dictionary of subbasin data
             output_path: Path to output GeoJSON file
-            crs_epsg: Optional CRS EPSG code (defaults to EPSG:2278)
+            crs_epsg: CRS of the coordinates, for example "EPSG:2278" (required). The file
+                states this CRS; the coordinates are not converted.
 
         Example:
             >>> subs, _, _ = HmsGeo.parse_basin_file("model.basin")
-            >>> HmsGeo.create_geojson_subbasins(subs, "subbasins.geojson")
+            >>> HmsGeo.create_geojson_subbasins(subs, "subbasins.geojson", "EPSG:2278")
         """
         output_path = Path(output_path)
         if not crs_epsg:
@@ -629,6 +633,7 @@ class HmsGeo:
         logger.info(f"Created subbasins GeoJSON with {len(features)} features at: {output_path}")
 
     @staticmethod
+    @log_call
     def create_geojson_junctions(junctions: Dict[str, Dict[str, Any]],
                                  output_path: Union[str, Path],
                                  crs_epsg: Optional[str] = None) -> None:
@@ -638,7 +643,8 @@ class HmsGeo:
         Args:
             junctions: Dictionary of junction data
             output_path: Path to output GeoJSON file
-            crs_epsg: Optional CRS EPSG code (defaults to EPSG:2278)
+            crs_epsg: CRS of the coordinates, for example "EPSG:2278" (required). The file
+                states this CRS; the coordinates are not converted.
         """
         output_path = Path(output_path)
         if not crs_epsg:
@@ -672,6 +678,7 @@ class HmsGeo:
         logger.info(f"Created junctions GeoJSON with {len(features)} features at: {output_path}")
 
     @staticmethod
+    @log_call
     def create_geojson_reaches(reaches: Dict[str, Dict[str, Any]],
                               output_path: Union[str, Path],
                               crs_epsg: Optional[str] = None) -> None:
@@ -681,7 +688,8 @@ class HmsGeo:
         Args:
             reaches: Dictionary of reach data
             output_path: Path to output GeoJSON file
-            crs_epsg: Optional CRS EPSG code (defaults to EPSG:2278)
+            crs_epsg: CRS of the coordinates, for example "EPSG:2278" (required). The file
+                states this CRS; the coordinates are not converted.
         """
         output_path = Path(output_path)
         if not crs_epsg:
@@ -721,6 +729,7 @@ class HmsGeo:
         logger.info(f"Created reaches GeoJSON with {len(features)} features at: {output_path}")
 
     @staticmethod
+    @log_call
     def create_geojson_boundaries(boundaries: List[Dict[str, Any]],
                                  output_path: Union[str, Path],
                                  crs_epsg: Optional[str] = None) -> None:
@@ -730,7 +739,8 @@ class HmsGeo:
         Args:
             boundaries: List of boundary features from parse_map_file
             output_path: Path to output GeoJSON file
-            crs_epsg: Optional CRS EPSG code (defaults to EPSG:2278)
+            crs_epsg: CRS of the coordinates, for example "EPSG:2278" (required). The file
+                states this CRS; the coordinates are not converted.
         """
         output_path = Path(output_path)
         if not crs_epsg:
@@ -784,30 +794,46 @@ class HmsGeo:
         logger.info(f"Created boundaries GeoJSON with {len(features)} features at: {output_path}")
 
     @staticmethod
+    @log_call
     def create_geojson_rivers(rivers: List[Dict[str, Any]],
                              output_path: Union[str, Path],
                              crs_epsg: Optional[str] = None) -> None:
         """
         Create GeoJSON file from river/stream polyline data.
 
+        The property ``length_2d_ft`` is the length of each river in feet:
+
+        - In a CRS in feet, such as State Plane feet, it is the length on the map in that
+          CRS's own feet. It is not corrected for the scale of the map projection, so it is not
+          the length on the ground.
+        - In any other CRS it is the length on the ground (WGS 84 ellipsoid) in feet of 0.3048 m.
+          This needs pyproj. The coordinates are not checked against the area of use of the CRS.
+        - It is null if the length cannot be determined. ``length_2d_ft_note`` then states the
+          reason, and a warning is logged.
+
+        The geometry is null too if the points are not a line that GeoJSON can hold: fewer than two
+        points, or a coordinate or height that is missing or not a finite number.
+
         Args:
             rivers: List of river features from parse_map_file
             output_path: Path to output GeoJSON file
-            crs_epsg: Optional CRS EPSG code (defaults to EPSG:2278)
+            crs_epsg: CRS of the coordinates, for example "EPSG:2278" (required). The file
+                states this CRS; the coordinates are not converted.
         """
         output_path = Path(output_path)
         if not crs_epsg:
             raise ValueError("crs_epsg is required (e.g. 'EPSG:2278'). Use HmsPrj.crs_epsg for auto-detected CRS.")
 
         features = []
+        lengths = HmsGeo._river_lengths_ft([river['coordinates'] for river in rivers], crs_epsg)
 
-        for idx, river in enumerate(rivers):
+        for idx, (river, (length_ft, reason)) in enumerate(zip(rivers, lengths)):
             coords = river['coordinates']
             segment_type = river['segment_type']
 
             feature = {
                 "type": "Feature",
-                "geometry": {
+                "geometry": None if HmsGeo._why_not_a_line(coords) else {
                     "type": "LineString",
                     "coordinates": coords
                 },
@@ -815,16 +841,23 @@ class HmsGeo:
                     "id": idx,
                     "segment_type": segment_type,
                     "num_vertices": len(coords),
-                    "length_2d_ft": HmsGeo._calculate_2d_length(coords)
+                    "length_2d_ft": length_ft
                 }
             }
+            if reason:
+                feature["properties"]["length_2d_ft_note"] = reason
 
             features.append(feature)
 
+        for reason, count in Counter(reason for _, reason in lengths if reason).items():
+            logger.warning(f"length_2d_ft is null for {count} of {len(rivers)} rivers: {reason}")
+
         geojson = HmsGeo._create_geojson_structure(features, crs_epsg)
 
+        # NaN and Infinity are not JSON. Encode before the file is opened, which empties it.
+        text = json.dumps(geojson, indent=2, allow_nan=False)
         with open(output_path, 'w') as f:
-            json.dump(geojson, f, indent=2)
+            f.write(text)
 
         logger.info(f"Created rivers GeoJSON with {len(features)} features at: {output_path}")
 
@@ -853,15 +886,113 @@ class HmsGeo:
         }
 
     @staticmethod
+    def _why_not_a_line(coords: List[List[float]]) -> Optional[str]:
+        """
+        Return why GeoJSON cannot hold these points as a line, or None if it can.
+
+        Args:
+            coords: Points of the line. All their coordinates count, also a height.
+        """
+        if len(coords) < 2:
+            return "not a line: fewer than two points"
+        for point in coords:
+            if not isinstance(point, (list, tuple)) or len(point) < 2:
+                return "not a line: a point is not a list of x and y"
+            for value in point:
+                if not isinstance(value, (int, float)) or isinstance(value, bool):
+                    kind = type(value).__name__
+                    return f"not a line: a coordinate is of type {kind}, not int or float"
+                try:
+                    finite = math.isfinite(value)
+                except OverflowError:  # an integer too large for a float
+                    finite = False
+                if not finite:
+                    return "not a line: a coordinate is not a finite number"
+        return None
+
+    @staticmethod
+    def _river_lengths_ft(lines: List[List[List[float]]],
+                          crs_epsg: str) -> List[Tuple[Optional[float], Optional[str]]]:
+        """
+        Measure rivers in feet, as described in create_geojson_rivers.
+
+        Each river is measured from its unrounded coordinates and on its own, so one that cannot
+        be measured does not affect the others.
+
+        Args:
+            lines: Coordinates of each river
+            crs_epsg: CRS of the coordinates
+
+        Returns:
+            For each river (length in feet, None), or (None, reason) if it cannot be measured
+        """
+        import numpy as np
+
+        to_lonlat = problem = None
+        try:
+            from pyproj import CRS, Geod, Transformer
+
+            crs = CRS.from_user_input(crs_epsg)
+            unit = crs.axis_info[0].unit_conversion_factor if crs.axis_info else None
+            if (crs.is_projected or crs.is_engineering) and unit and round(unit, 4) == 0.3048:
+                pass  # US survey, international or another foot: the length on the map
+            elif crs.is_geographic and crs.axis_info[0].unit_name == "radian":
+                problem = f"{crs_epsg} is in radians, which pyproj reads as degrees"
+            elif crs.is_projected or crs.is_geographic:
+                to_lonlat = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+                geod = Geod(ellps="WGS84")
+            else:
+                problem = f"{crs_epsg} does not state where on the earth the coordinates are"
+        except ImportError:
+            problem = (f"without pyproj the unit of {crs_epsg} is not known; "
+                       'pip install "hms-commander[gis]"')
+        except RuntimeError:  # pyproj.exceptions.CRSError and ProjError
+            problem = f"pyproj does not know the CRS {crs_epsg}"
+
+        def measure(coords):
+            reason = HmsGeo._why_not_a_line(coords) or problem
+            if reason:
+                return None, reason
+            if to_lonlat is None:
+                try:
+                    length = HmsGeo._calculate_2d_length(coords)
+                except OverflowError:
+                    length = math.inf
+                return (length, None) if length < math.inf else (None, "the line is too long")
+
+            # Vertices alternate with the middle of each segment on the map
+            xy = np.array([point[:2] for point in coords], dtype=float)
+            path = np.empty((2 * len(xy) - 1, 2))
+            path[::2] = xy
+            path[1::2] = (xy[:-1] + xy[1:]) / 2.0
+            lon, lat = to_lonlat.transform(path[:, 0], path[:, 1])
+            on_earth = np.isfinite(lon) & (np.abs(lon) <= 360.0) & (np.abs(lat) <= 90.0)
+            if not on_earth.all():
+                return None, (f"a point in {crs_epsg} cannot be transformed to a finite position "
+                              "on the earth")
+            if crs.is_geographic:
+                # A jump, as from 179.9 to -179.9, leaves open which way the river runs. A line in
+                # a projected CRS is straight on the map, also where its longitudes pass 180.
+                jumps = np.degrees(np.abs(np.diff(xy[:, 0])) * unit)
+                if (jumps > 180.0 + 1e-9).any():
+                    return None, "the longitude jumps by more than 180 degrees between two points"
+            length_m = geod.line_length(lon, lat)
+            if length_m > 1.01 * geod.line_length(lon[::2], lat[::2]) + 1.0:
+                return None, "a segment spans too much of the globe"
+            return round(length_m / 0.3048, 2), None
+
+        return [measure(coords) for coords in lines]
+
+    @staticmethod
     def _calculate_2d_length(coords: List[List[float]]) -> float:
         """
-        Calculate 2D length of a polyline in feet.
+        Calculate 2D length of a polyline in map units.
 
         Args:
             coords: List of [x, y] coordinate pairs
 
         Returns:
-            Length in feet
+            Length in map units
         """
         length = 0.0
         for i in range(len(coords) - 1):
@@ -871,6 +1002,7 @@ class HmsGeo:
         return round(length, 2)
 
     @staticmethod
+    @log_call
     def create_geojson_diversions(diversions: Dict[str, Dict[str, Any]],
                                   output_path: Union[str, Path],
                                   crs_epsg: Optional[str] = None) -> None:
@@ -883,11 +1015,12 @@ class HmsGeo:
         Args:
             diversions: Dictionary of diversion data (name -> attributes)
             output_path: Path to output GeoJSON file
-            crs_epsg: Optional CRS EPSG code (defaults to EPSG:2278)
+            crs_epsg: CRS of the coordinates, for example "EPSG:2278" (required). The file
+                states this CRS; the coordinates are not converted.
 
         Example:
             >>> diversions = HmsGeo._parse_diversions("model.basin")
-            >>> HmsGeo.create_geojson_diversions(diversions, "hms_diversions.geojson")
+            >>> HmsGeo.create_geojson_diversions(diversions, "hms_diversions.geojson", "EPSG:2278")
         """
         output_path = Path(output_path)
         if not crs_epsg:
@@ -1038,7 +1171,8 @@ class HmsGeo:
             geo_path: Path to .geo file (optional)
             map_path: Path to .map file (optional)
             output_dir: Directory for output files (defaults to basin file directory)
-            crs_epsg: Optional CRS EPSG code (defaults to EPSG:2278)
+            crs_epsg: CRS of the coordinates, for example "EPSG:2278" (required). The file
+                states this CRS; the coordinates are not converted.
             include_diversions: If True, extract diversion elements to GeoJSON
                 (default True). Diversions are critical for upstream area analysis.
 
@@ -1051,6 +1185,7 @@ class HmsGeo:
             ...     "model.basin",
             ...     geo_path="model.geo",
             ...     map_path="model.map",
+            ...     crs_epsg="EPSG:2278",
             ...     include_diversions=True
             ... )
             >>> print(outputs.keys())

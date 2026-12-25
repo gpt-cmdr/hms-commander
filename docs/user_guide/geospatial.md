@@ -31,15 +31,16 @@ features = HmsGeo.parse_map_file("model.map")
 HmsGeo.create_geojson_subbasins(
     subbasins=subbasins,
     output_path="subbasins.geojson",
-    crs_epsg="EPSG:2278"  # Texas State Plane Central
+    crs_epsg="EPSG:2278"  # the CRS the model is in: NAD83 / Texas South Central (ftUS)
 )
 
 # Export all features
-HmsGeo.export_all_geojson(
+HmsGeo.extract_all_gis(
     basin_path="model.basin",
-    output_dir="geojson_output",
     geo_path="model.geo",
-    map_path="model.map"
+    map_path="model.map",
+    output_dir="geojson_output",
+    crs_epsg="EPSG:2278"
 )
 ```
 
@@ -76,18 +77,24 @@ HMS Commander uses pyproj for coordinate transformations:
 ```python
 # Common CRS examples
 crs_examples = {
-    "EPSG:2278": "Texas State Plane Central (US Feet)",
-    "EPSG:2277": "Texas State Plane North (US Feet)",
+    "EPSG:2278": "NAD83 / Texas South Central (ftUS)",
+    "EPSG:2277": "NAD83 / Texas Central (ftUS)",
     "EPSG:26914": "UTM Zone 14N (NAD83)",
     "EPSG:4326": "WGS84 (Lat/Lon)"
 }
 
-# Transform to WGS84 for web mapping
+# crs_epsg states the CRS the model is in; it does not convert coordinates
 HmsGeo.create_geojson_subbasins(
     subbasins=subbasins,
-    output_path="web_map.geojson",
-    crs_epsg="EPSG:4326"  # Web standard
+    output_path="subbasins.geojson",
+    crs_epsg="EPSG:2278"
 )
+
+# Convert the exported file to longitude/latitude for web mapping.
+# GeoPandas is optional: pip install "hms-commander[gis]"
+import geopandas as gpd
+
+gpd.read_file("subbasins.geojson").to_crs("EPSG:4326").to_file("web_map.geojson", driver="GeoJSON")
 ```
 
 ## GeoJSON Output
@@ -95,13 +102,17 @@ HmsGeo.create_geojson_subbasins(
 Exported GeoJSON files are compatible with:
 - **QGIS** - Load directly as vector layers
 - **ArcGIS Pro** - Import as features
-- **Leaflet/Mapbox** - Web mapping
+- **Leaflet/Mapbox** - Web mapping, after conversion to longitude/latitude (see above)
 - **Python** - GeoPandas, Folium
+
+Rivers have their length in feet in `length_2d_ft`: the map length if the model's CRS is in feet,
+and the length on the ground otherwise. It is null, with the reason in `length_2d_ft_note`, if the
+length cannot be determined. A river whose points do not form a valid line has a null geometry too.
 
 ## Key Operations
 
 - **Parse files** - `parse_geo_file()`, `parse_basin_file()`, `parse_map_file()`
-- **Export GeoJSON** - `create_geojson_subbasins()`, `export_all_geojson()`
+- **Export GeoJSON** - `create_geojson_subbasins()`, `extract_all_gis()`
 - **Project info** - `get_project_centroid_latlon()`, `get_project_bounds()`
 
 ## Cloud-Native Export
