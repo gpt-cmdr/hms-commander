@@ -417,7 +417,7 @@ def test_length_is_unknown_without_pyproj(tmp_path, monkeypatch, caplog, crs):
     path = tmp_path / "rivers.geojson"
     with caplog.at_level(logging.WARNING):
         first, second = write_features(path, crs, line, river((500000, 3300000)))
-    assert_unknown(first["properties"], "pip install hms-commander[gis]", caplog)
+    assert_unknown(first["properties"], 'pip install "hms-commander[gis]"', caplog)
     assert first["geometry"]["coordinates"] == line["coordinates"]
     assert_unknown(second["properties"], "fewer than two points", caplog)
     assert second["geometry"] is None

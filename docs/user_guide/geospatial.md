@@ -90,7 +90,8 @@ HmsGeo.create_geojson_subbasins(
     crs_epsg="EPSG:2278"
 )
 
-# Convert the exported file to longitude/latitude for web mapping
+# Convert the exported file to longitude/latitude for web mapping.
+# GeoPandas is optional: pip install "hms-commander[gis]"
 import geopandas as gpd
 
 gpd.read_file("subbasins.geojson").to_crs("EPSG:4326").to_file("web_map.geojson", driver="GeoJSON")

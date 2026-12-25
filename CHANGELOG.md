@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   length. This applies when the CRS is unknown, does not state a position on the earth or is in radians,
   when a point cannot be transformed to a finite position on the earth, when the longitude of a river in
   longitude/latitude jumps by more than 180° between two points, and when pyproj
-  (`pip install hms-commander[gis]`) is missing, also for models in feet, because the unit of the CRS is
+  (`pip install "hms-commander[gis]"`) is missing, also for models in feet, because the unit of the CRS is
   then not known. Map units were written before.
 - A river with fewer than two points, or with a coordinate or height that is missing, not a number or not
   finite, stays in the rivers GeoJSON with its properties, but with a null geometry, a null length and the

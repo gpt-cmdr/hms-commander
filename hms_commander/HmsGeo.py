@@ -581,6 +581,7 @@ class HmsGeo:
         }
 
     @staticmethod
+    @log_call
     def create_geojson_subbasins(subbasins: Dict[str, Dict[str, Any]],
                                  output_path: Union[str, Path],
                                  crs_epsg: Optional[str] = None) -> None:
@@ -632,6 +633,7 @@ class HmsGeo:
         logger.info(f"Created subbasins GeoJSON with {len(features)} features at: {output_path}")
 
     @staticmethod
+    @log_call
     def create_geojson_junctions(junctions: Dict[str, Dict[str, Any]],
                                  output_path: Union[str, Path],
                                  crs_epsg: Optional[str] = None) -> None:
@@ -676,6 +678,7 @@ class HmsGeo:
         logger.info(f"Created junctions GeoJSON with {len(features)} features at: {output_path}")
 
     @staticmethod
+    @log_call
     def create_geojson_reaches(reaches: Dict[str, Dict[str, Any]],
                               output_path: Union[str, Path],
                               crs_epsg: Optional[str] = None) -> None:
@@ -726,6 +729,7 @@ class HmsGeo:
         logger.info(f"Created reaches GeoJSON with {len(features)} features at: {output_path}")
 
     @staticmethod
+    @log_call
     def create_geojson_boundaries(boundaries: List[Dict[str, Any]],
                                  output_path: Union[str, Path],
                                  crs_epsg: Optional[str] = None) -> None:
@@ -790,6 +794,7 @@ class HmsGeo:
         logger.info(f"Created boundaries GeoJSON with {len(features)} features at: {output_path}")
 
     @staticmethod
+    @log_call
     def create_geojson_rivers(rivers: List[Dict[str, Any]],
                              output_path: Union[str, Path],
                              crs_epsg: Optional[str] = None) -> None:
@@ -940,7 +945,7 @@ class HmsGeo:
                 problem = f"{crs_epsg} does not state where on the earth the coordinates are"
         except ImportError:
             problem = (f"without pyproj the unit of {crs_epsg} is not known; "
-                       "pip install hms-commander[gis]")
+                       'pip install "hms-commander[gis]"')
         except RuntimeError:  # pyproj.exceptions.CRSError and ProjError
             problem = f"pyproj does not know the CRS {crs_epsg}"
 
@@ -997,6 +1002,7 @@ class HmsGeo:
         return round(length, 2)
 
     @staticmethod
+    @log_call
     def create_geojson_diversions(diversions: Dict[str, Dict[str, Any]],
                                   output_path: Union[str, Path],
                                   crs_epsg: Optional[str] = None) -> None:
