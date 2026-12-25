@@ -214,14 +214,25 @@ End:
         Args:
             subbasin_geometries: Dictionary mapping subbasin names to Shapely Polygon geometries
             grid_coords: Tuple of (longitude_array, latitude_array) defining grid cell centers
+                in degrees, with the same longitudes (-180 to 180 or 0 to 360) as the
+                subbasins
             output_hrapcells: Output hrapcells file path
             outlet_points: Dictionary mapping subbasin names to outlet coordinates (lon, lat).
                 If None, uses centroid of lowest-elevation grid cells.
-            cell_size_km: Grid cell size in km. If None, calculated from coordinates.
-            grid_origin: Grid index origin (x_min, y_min). If None, calculated from coordinates.
+            cell_size_km: Nominal grid cell size in km. Each whole cell then counts as
+                cell_size_km squared, wherever it is. If None, areas are measured on the
+                ground (WGS 84 ellipsoid).
+            grid_origin: Cell numbers (x, y) of the first longitude and the first
+                latitude, two whole numbers. For a DSS grid, give the "lower_left_cell"
+                of the record that HmsDss.read_grid() returns. If None, the numbers
+                start at an arbitrary (600, 300) and do not match a DSS grid.
 
         Returns:
             Path to created hrapcells file
+
+        Raises:
+            ValueError: If a real number in the pair grid_origin is not whole, or if a
+                subbasin has latitudes beyond 90 degrees and cell_size_km is not given
 
         Example:
             >>> from hms_commander import HmsGrid, HmsHuc
@@ -249,12 +260,23 @@ End:
             - Output format: HMS hrapcells file
             - Header: "Parameter Order: xCoord yCoord TravelLength Area"
             - Grid cells: "GRIDCELL: x y travel_length area"
-            - Travel length: Distance from grid cell centroid to subbasin outlet (km)
+            - Travel length: Distance from grid cell centroid to subbasin outlet (km),
+              approximate: one length of a degree is used for the whole grid
             - Area: Grid cell area within subbasin (km²)
+            - HEC-HMS finds the rainfall of a cell by its numbers, not by its position.
+              Make the cell file and the DSS grid from the same coordinates in ascending
+              order, and take grid_origin from the DSS record. The position of a
+              longitude/latitude record can be up to one cell too far east and north,
+              and off by more in large grids with single-precision coordinates. A cell
+              file that was numbered independently, or remapped by position, can
+              therefore pick another cell's rainfall even if every number is in range.
+              Compare a known off-diagonal rainfall value with the source.
             - See tenk/hrapcells for reference format
         """
         try:
             import numpy as np
+            import shapely
+            from pyproj import Proj
             from shapely.geometry import box, Point
         except ImportError:
             raise ImportError(
@@ -273,17 +295,19 @@ End:
         d_lon = abs(lon_coords[1] - lon_coords[0]) if n_lon > 1 else 0.01
         d_lat = abs(lat_coords[1] - lat_coords[0]) if n_lat > 1 else 0.01
 
-        # Approximate cell size in km (at mid-latitude)
+        # Approximate length of a degree in km (at mid-latitude), for travel lengths
         mid_lat = np.mean(lat_coords)
         km_per_deg_lon = 111.32 * np.cos(np.radians(mid_lat))  # km per degree longitude
         km_per_deg_lat = 110.574  # km per degree latitude (approximately constant)
 
-        if cell_size_km is None:
-            cell_width_km = d_lon * km_per_deg_lon
-            cell_height_km = d_lat * km_per_deg_lat
-            cell_area_km2 = cell_width_km * cell_height_km
-        else:
-            cell_area_km2 = cell_size_km ** 2
+        # Areas on this equal-area map of the ellipsoid are areas on the ground, in m².
+        # Longitude is scaled here because Proj wraps it at 180 degrees.
+        equal_area = Proj(proj="cea", ellps="WGS84")
+        m_per_deg_lon = equal_area(1.0, 0.0)[0]
+
+        def on_map(lonlat):
+            y = equal_area(np.zeros(len(lonlat)), lonlat[:, 1])[1]
+            return np.column_stack([lonlat[:, 0] * m_per_deg_lon, y])
 
         # Calculate grid origin indices if not provided
         if grid_origin is None:
@@ -292,6 +316,11 @@ End:
             y_origin = 300  # Arbitrary starting index
         else:
             x_origin, y_origin = grid_origin
+            if x_origin % 1 != 0 or y_origin % 1 != 0:
+                raise ValueError(
+                    f"grid_origin must be whole numbers, not {grid_origin!r}"
+                )
+            x_origin, y_origin = int(x_origin), int(y_origin)
 
         # Build output content
         lines = []
@@ -302,6 +331,11 @@ End:
 
         for subbasin_name, subbasin_geom in subbasin_geometries.items():
             subbasin_lines = []
+            if cell_size_km is None and np.abs(subbasin_geom.bounds[1::2]).max() > 90:
+                raise ValueError(
+                    f"Subbasin {subbasin_name!r} has latitudes beyond 90 degrees. "
+                    "Convert the subbasins to EPSG:4326 to measure areas on the ground."
+                )
 
             # Determine outlet point for travel length calculation
             if outlet_points and subbasin_name in outlet_points:
@@ -326,9 +360,14 @@ End:
                         intersection = subbasin_geom.intersection(cell_poly)
 
                         # Calculate area of intersection in km²
-                        # Use fraction of cell area based on intersection fraction
-                        cell_fraction = intersection.area / cell_poly.area
-                        area_km2 = cell_fraction * cell_area_km2
+                        if cell_size_km is None:
+                            # Added vertices keep edges straight in longitude/latitude
+                            shape = shapely.segmentize(intersection, 0.01)
+                            area_km2 = shapely.transform(shape, on_map).area / 1e6
+                        else:
+                            # Use fraction of cell area based on intersection fraction
+                            cell_fraction = intersection.area / cell_poly.area
+                            area_km2 = cell_fraction * cell_size_km ** 2
 
                         # Only include cells with meaningful area
                         if area_km2 > 0.001:  # Threshold: 0.001 km²
@@ -343,7 +382,7 @@ End:
                             y_idx = y_origin + i_lat
 
                             subbasin_lines.append(
-                                f"GRIDCELL:  {x_idx}  {y_idx}  {travel_length_km:.2f}  {area_km2:.2f}"
+                                f"GRIDCELL:  {x_idx}  {y_idx}  {travel_length_km:.2f}  {area_km2:.4f}"
                             )
                             total_cells += 1
 
@@ -361,13 +400,107 @@ End:
         return output_path
 
     @staticmethod
+    def _is_lonlat_mapping(attrs) -> bool:
+        """Return whether a grid mapping states degrees east and north of Greenwich."""
+        from pyproj import CRS
+
+        try:
+            crs = CRS.from_cf(attrs)
+        except Exception:  # pyproj raises several types for what it cannot read
+            return False
+        axes = crs.axis_info[:2]
+        return (
+            attrs.get("grid_mapping_name", "latitude_longitude") == "latitude_longitude"
+            and crs.is_geographic
+            and not crs.is_derived
+            and crs.prime_meridian.longitude == 0
+            and {a.direction for a in axes} == {"east", "north"}
+            and all(
+                math.isclose(a.unit_conversion_factor, math.radians(1), rel_tol=1e-6)
+                for a in axes
+            )
+        )
+
+    @staticmethod
+    def _rainfall_axes(ds, variable: Optional[str], file_name: str) -> list:
+        """Return the longitudes and the latitudes of the rainfall in a dataset.
+
+        Reads only what belongs to the rainfall variable: its axes and its grid mapping.
+        Raises ValueError if these state anything but degrees east and north from
+        Greenwich.
+        """
+        bounds = {
+            str(v.attrs["bounds"]) for v in ds.variables.values() if "bounds" in v.attrs
+        }
+        gridded = [k for k, v in ds.data_vars.items() if v.ndim > 1 and k not in bounds]
+        if variable is None and len(gridded) == 1:
+            variable = gridded[0]
+        if variable not in ds.data_vars:
+            raise ValueError(
+                f"Name the rainfall variable of {file_name} with variable=, which is "
+                f"now {variable!r}. Variables with two or more axes: "
+                f"{', '.join(gridded) or 'none'}"
+            )
+        rain = ds[variable]
+
+        def refuse(reason):
+            raise ValueError(
+                f"{variable!r} in {file_name} is not on longitude and latitude axes in "
+                f"degrees: {reason}. Convert the grid to EPSG:4326 or correct its "
+                "metadata."
+            )
+
+        refs = {**rain.encoding, **rain.attrs}
+        own = {*rain.dims, *str(refs.get("coordinates", "")).split()}
+        # The name may be followed by the axes, as in "crs: lat lon"
+        mapping_name = str(refs.get("grid_mapping", "")).split(":")[0].strip()
+        mapping = ds.variables.get(mapping_name)
+        if mapping is not None and not HmsGrid._is_lonlat_mapping(mapping.attrs):
+            refuse(
+                f"its grid mapping {mapping_name!r} does not state degrees east and "
+                "north of Greenwich"
+            )
+
+        axes = []
+        for kind, names, letter, direction in (
+            ("longitude", ("longitude", "lon", "x"), "X", "e|east"),
+            ("latitude", ("latitude", "lat", "y"), "Y", "n|north"),
+        ):
+            found = [
+                key for key, c in rain.coords.items()
+                if key in own and c.ndim
+                and (key in names or c.attrs.get("standard_name") == kind)
+            ]
+            if len(found) != 1 or found[0] not in rain.dims:
+                refuse(
+                    f"it must have exactly one {kind}, named {' or '.join(names)} or "
+                    f"with the standard_name {kind!r}, which is a dimension with "
+                    f"coordinates; found: {', '.join(found) or 'none'}"
+                )
+            axis = found[0]
+            attrs = rain[axis].attrs
+            units = str(attrs.get("units", "")).strip()
+            degrees = rf"(decimal[ _])?(deg|degrees?|°)[ _]*({direction})?"
+            if units and not re.fullmatch(degrees, units, re.IGNORECASE):
+                refuse(f"{axis!r} is in {units!r}")
+            if not units and mapping is None and axis in ("x", "y"):
+                refuse(f"{axis!r} has no units and {variable!r} has no grid mapping")
+            for key, expected in (("standard_name", kind), ("axis", letter)):
+                if str(attrs.get(key, expected)).strip().lower() != expected.lower():
+                    refuse(f"the {key} of {axis!r} is {attrs[key]!r}")
+            axes.append(rain[axis].values)
+        return axes
+
+    @staticmethod
     @log_call
     def map_aorc_to_subbasins(
         basin_geometry: Union[str, Path, 'gpd.GeoDataFrame', 'shapely.geometry.Polygon'],
         aorc_grid: Union[str, Path],
         output_hrapcells: Union[str, Path],
         subbasin_name: Optional[str] = None,
-        method: str = "intersection"
+        method: str = "intersection",
+        grid_origin: Optional[Tuple[int, int]] = None,
+        variable: Optional[str] = None
     ) -> Path:
         """
         Generate grid cell mapping file from AORC NetCDF (hrapcells format).
@@ -376,46 +509,66 @@ End:
         and maps them to subbasin boundaries.
 
         Args:
-            basin_geometry: Subbasin geometry, one of:
+            basin_geometry: Subbasin geometry in longitude/latitude, one of:
                 - Path to shapefile
                 - GeoDataFrame with geometry
                 - Shapely Polygon (single subbasin)
-            aorc_grid: Path to AORC NetCDF file
+            aorc_grid: Path to AORC NetCDF file, or to another file with rainfall on
+                longitude and latitude axes in degrees, in any order. The axes are known
+                by their names (longitude or lon, latitude or lat) or by their
+                standard_name (longitude, latitude). They can also be named x and y, if
+                their units or the grid mapping state degrees.
             output_hrapcells: Output hrapcells file path
             subbasin_name: Name of subbasin (for multi-subbasin files)
             method: Mapping method (default: "intersection"):
                 - "intersection": Spatial intersection (exact, slow)
                 - "centroid": Grid cell centroid within subbasin (fast)
                 - "nearest": Nearest grid cell (approximate)
+            grid_origin: Cell numbers of the first longitude and the first latitude: the
+                "lower_left_cell" of the DSS record. See map_grid_to_subbasins().
+            variable: Name of the rainfall variable in the file. If None, the file must
+                have exactly one variable with two or more axes. Cell bounds do not
+                count.
 
         Returns:
             Path to created hrapcells file
 
+        Raises:
+            ValueError: If the rainfall variable is not in the file, or not given and
+                not clear; if its axes are not one longitude and one latitude in degrees
+                east and north of Greenwich; or as in map_grid_to_subbasins()
+
         Example:
-            >>> from hms_commander import HmsGrid, HmsHuc
+            >>> from hms_commander import HmsDss, HmsGrid, HmsHuc
             >>>
             >>> # Get HUC12 watershed
             >>> bounds = (-77.71, 41.01, -77.25, 41.22)
             >>> watersheds = HmsHuc.get_huc12_for_bounds(bounds)
             >>> huc12 = watersheds.iloc[0]
             >>>
-            >>> # Map AORC grid to HUC12
+            >>> # Map AORC grid to HUC12, with the cell numbers of its DSS grid
+            >>> dss_file = "precip/aorc_may2020.dss"
+            >>> record = HmsDss.read_grid(dss_file, HmsDss.get_catalog(dss_file)[0])
             >>> HmsGrid.map_aorc_to_subbasins(
             ...     basin_geometry=huc12['geometry'],
             ...     aorc_grid="precip/aorc_may2020.nc",
             ...     output_hrapcells=f"regions/huc12_{huc12['huc12']}",
-            ...     subbasin_name=huc12['name']
+            ...     subbasin_name=huc12['name'],
+            ...     grid_origin=record["lower_left_cell"]
             ... )
 
         Notes:
             - Reads grid coordinates from AORC NetCDF file
-            - Uses map_grid_to_subbasins() internally
+            - Uses map_grid_to_subbasins() internally; see its notes on cell numbers
+            - If all subbasins lie beyond the same edge of the grid, its longitudes are
+              shifted by 360 degrees. Otherwise give subbasins and rainfall the same
+              longitudes (-180 to 180 or 0 to 360), or use one call per subbasin.
             - See tenk/regions/hrapcells for reference format
         """
         try:
             import xarray as xr
             import geopandas as gpd
-            from shapely.geometry import Polygon
+            import shapely
         except ImportError:
             raise ImportError(
                 "HmsGrid.map_aorc_to_subbasins() requires xarray and geopandas.\n"
@@ -424,15 +577,9 @@ End:
 
         # Load AORC NetCDF to get grid coordinates
         aorc_path = Path(aorc_grid)
-        ds = xr.open_dataset(aorc_path)
-
-        # Find coordinate variables
-        lon_dim = 'longitude' if 'longitude' in ds.dims else 'lon' if 'lon' in ds.dims else 'x'
-        lat_dim = 'latitude' if 'latitude' in ds.dims else 'lat' if 'lat' in ds.dims else 'y'
-
-        lon_coords = ds[lon_dim].values
-        lat_coords = ds[lat_dim].values
-        ds.close()
+        with xr.open_dataset(aorc_path) as ds:
+            axes = HmsGrid._rainfall_axes(ds, variable, aorc_path.name)
+        lon_coords, lat_coords = axes
 
         # Handle different geometry input types
         if isinstance(basin_geometry, (str, Path)):
@@ -460,11 +607,21 @@ End:
             name = subbasin_name or 'Subbasin1'
             geometries = {name: basin_geometry}
 
+        # -180 to 180 and 0 to 360 number the same meridians. If the grid ends before it
+        # reaches any subbasin, use the other numbers.
+        west, _, east, _ = shapely.total_bounds(list(geometries.values()))
+        half = abs(lon_coords[1] - lon_coords[0]) / 2 if len(lon_coords) > 1 else 0.005
+        if east < lon_coords.min() - half:
+            lon_coords = lon_coords.astype(float) - 360
+        elif west > lon_coords.max() + half:
+            lon_coords = lon_coords.astype(float) + 360
+
         # Call the main mapping function
         return HmsGrid.map_grid_to_subbasins(
             subbasin_geometries=geometries,
             grid_coords=(lon_coords, lat_coords),
-            output_hrapcells=output_hrapcells
+            output_hrapcells=output_hrapcells,
+            grid_origin=grid_origin
         )
 
     @staticmethod

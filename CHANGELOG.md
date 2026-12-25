@@ -49,6 +49,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into the file, which other programs then could not read at all. As before, the export writes straight
   into its target, so a disk that fills up meanwhile leaves an incomplete file. Two exports to the same file at the
   same time can also damage it, as before: run them one after the other.
+- `HmsGrid.map_aorc_to_subbasins` reads the axes, their units and the grid mapping of the
+  rainfall variable only. It raises `ValueError`, where it used to write a cell file, if
+  - `variable` is not given and the file does not have exactly one variable with two or
+    more axes. Cell bounds do not count, but a static grid such as elevation does;
+  - the rainfall does not have exactly one longitude and one latitude, each a dimension
+    with coordinates. They are known by their names (`longitude`, `lon` or `x`, and
+    `latitude`, `lat` or `y`) or by their `standard_name`. Coordinates that only another
+    variable names do not count;
+  - an axis has units other than degrees, or degrees in another direction (such as
+    `degrees_west`), or its `standard_name` or `axis` attribute states another axis;
+  - an axis named `x` or `y` has no units and the rainfall has no grid mapping;
+  - the grid mapping is projected or rotated, does not count degrees east and north from
+    Greenwich, or cannot be read.
+- `HmsGrid.map_grid_to_subbasins` raises `ValueError` if a real number in the pair
+  `grid_origin` is not whole, and if a subbasin has latitudes beyond 90 degrees and
+  `cell_size_km` is not given.
+- `HmsAorc.convert_to_dss_grid` without `target_crs` raises `ValueError`, before it writes
+  anything, if latitudes or longitudes descend in a file with another order of the axes than
+  (time, latitude, longitude) or, with a single time, (latitude, longitude). Sort the
+  coordinates and the rainfall together into ascending order. Then make the DSS file and the
+  cell file again from the sorted file.
 
 ### Fixed
 
@@ -79,11 +100,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`HmsGeo.export_all_geojson`; it is `extract_all_gis`), named two Texas State Plane zones wrongly, and
   passed `crs_epsg="EPSG:4326"` to convert an export for web maps. `crs_epsg` only states the CRS the model
   is in. The `HmsGeo` docstrings said that it had a default; it is required.
+- **Cell areas from `HmsGrid` are areas on the ground.** `map_grid_to_subbasins` and
+  `map_aorc_to_subbasins` write the area of each cell inside a subbasin on the WGS 84
+  ellipsoid, in km² with 4 decimals. Versions 0.2.0 to 0.7.0 gave every whole cell of a
+  grid the same area, for the middle latitude of the grid, with 2 decimals. In a small AORC
+  window (41.0 to 41.2 degrees north) that was 0.64 instead of 0.647 to 0.649 km². The error
+  grows with the height of the grid: for cells of 0.01 degrees from 26 to 48 degrees north,
+  areas were 12 % too small in the south and 18 % too large in the north. Areas with
+  `cell_size_km` stay nominal.
+  - *Make again:* cell files that these functions wrote without `cell_size_km`, now with
+    the `grid_origin` of the DSS record, then the HEC-HMS runs that use them. Compare the
+    total area of each subbasin's cells with its area in the basin model.
+- **Rainfall files with another order of the axes.** `HmsAorc.convert_to_dss_grid` puts each
+  value into the row of its latitude, the column of its longitude and the record of its
+  time, for any order of the axes (descending axes: see above). Versions 0.2.0 to 0.7.0 took
+  every file as (time, latitude, longitude) or, with a single time, (latitude, longitude). If
+  the lengths of the axes happened to match, they wrote rainfall of other cells and hours
+  without an error. Examples are square grids with the longitudes first, and (longitude,
+  latitude, time) with as many times as longitudes. Otherwise they raised `ValueError`.
+  - *Make again:* every DSS file made from a rainfall file with another order of the axes
+    than these two, also if only the time is in another place and if all coordinates ascend.
+    Use the source file and a new DSS file name, then make the matching cell files and runs.
+    Compare the rainfall of a known off-diagonal cell at a known hour with the source.
+- **Longitudes from 0 to 360 degrees.** `map_aorc_to_subbasins` finds the cells of a
+  subbasin at -95 degrees in a file with longitudes from 0 to 360, and of one at 265
+  degrees in a file from -180 to 180. This needs all subbasins of the call to lie beyond the
+  same edge of the grid. Otherwise give subbasins and rainfall the same longitudes, or use
+  one call per subbasin. Versions 0.2.0 to 0.7.0 left such subbasins out of the cell file
+  without an error.
+  - *Make again:* cell files that lack subbasins.
+- **Cell numbers are whole numbers of any size.** With a `grid_origin` of floats, versions
+  0.2.0 to 0.7.0 wrote numbers such as `601.0`, which `read_hrapcells` cannot read. NumPy
+  integers wrapped around beyond 64 bits.
+  - *Make again:* cell files with such numbers.
+- `examples/aorc_integration_example.py` gives its cell files the cell numbers of its DSS
+  grid. It used arbitrary numbers, which do not match the DSS grid.
 
 ### Added
 
 - The native-engine CI job runs the test suite on the default backend, checks that it
   resolves to native, and also runs on macOS.
+- `HmsGrid.map_aorc_to_subbasins` takes `grid_origin`, the cell numbers of the DSS grid (as
+  `map_grid_to_subbasins` does), and `variable`, the name of the rainfall variable.
+
+### Known errors
+
+These errors are also in 0.2.0 to 0.7.0.
+
+- **The position of longitude/latitude DSS records.** A record can lie up to one cell too
+  far east and north. HEC-HMS finds rainfall by cell numbers, not by position. Make the cell
+  file and the record from the same ascending coordinates, and give the record's
+  `lower_left_cell` as `grid_origin`. A cell file that was numbered independently or remapped
+  by position can pick another cell's rainfall even if every number is in range. Compare the
+  rainfall of a known off-diagonal cell with the source.
+- **The cell size of longitude/latitude DSS records** is the mean of the first longitude
+  interval and the first latitude interval. With single-precision or rounded coordinates,
+  cells are therefore off by more on a map the farther they are from the first cell. These
+  are measured examples, not limits, for the last column of single-precision coordinates
+  every 0.01 degrees:
+  - 256 columns from 265.005, latitudes from 30.395 to the north: 0.129 cell
+  - 256 columns from 265.015, latitudes from 35.005 to the north: 0.285 cell
+  - 7,000 columns from 230.005, latitudes from 20.005 to the north: 1.841 cells
+  - 7,000 columns from 230.005, latitudes from 54.995 to the south: 2.509 cells
+
+  Uneven intervals and cells that are not square are written without an error. Rainfall
+  found by the record's cell numbers is not affected.
+- **Cell numbers without `grid_origin`** start at an arbitrary (600, 300) and do not match
+  the DSS record. There is no warning. `map_aorc_to_subbasins` always wrote such numbers
+  before.
+- If latitudes or longitudes descend in a (time, latitude, longitude) or (latitude,
+  longitude) file, a DSS record stores them in reverse, so its map is upside down or
+  mirrored. The cell numbers of a cell file from the same coordinates still find the right
+  rainfall.
+- **`convert_to_dss_grid` needs longitudes in degrees east and latitudes in degrees north.** It
+  does not check units or the grid mapping. The file must have only one data variable. If
+  writing fails midway, grids already written can stay in the DSS file.
+- **The first two longitudes and latitudes of a grid set the width and height of all its cells
+  in `HmsGrid`.** If other intervals differ from the first, as with rounded or
+  single-precision coordinates, neighboring cells leave gaps or overlap by the difference.
+  For centers every 1/24 degree with 4 decimals this is 0.0001 degrees, or 0.24 % of a cell.
+  The areas then do not add up exactly to the area of the subbasin, and a narrow part of it
+  can be lost or counted twice. Cell bounds in the file are ignored.
+- `HmsGrid` ignores a grid mapping or coordinates that are named but not in the file. If the
+  rainfall names several grid mappings, only the first counts, and contradictions within one
+  can remain unnoticed. Longitudes and latitudes on another datum are not converted to
+  WGS 84. Travel lengths use one length of a degree for the whole grid. The coordinate
+  system and the names of the subbasins are not checked. A subbasin outside the grid, or its
+  part beyond the edge of the grid (such as west of Greenwich on a grid from 0 to 360), gets
+  no cells, without an error. The argument `method` of `map_aorc_to_subbasins` has no effect.
 
 ## [0.7.0] - 2026-12-19
 
