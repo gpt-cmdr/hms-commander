@@ -136,6 +136,161 @@ else:
 - **Comparison** - `compare_runs()` - Multi-run analysis
 - **Export** - `export_results_to_csv()` - CSV output
 
+## Compare simulated and observed flows
+
+Use the basin model that produced the run DSS file. The following example
+reads the Castro sample results distributed with HEC-HMS 4.13 or 4.14.
+Set `version` to the installation that will compute the trial. Use a fresh
+sample folder for each version.
+
+```python
+from hms_commander import HmsCalibration, HmsExamples, HmsOptimization
+
+version = "4.14"  # or "4.13"
+folder = HmsExamples.extract_project("castro", version=version, suffix=version, overwrite=False)
+basin = folder / "Castro_1.basin"
+gages = HmsCalibration.get_observed_gages(basin)
+stats = HmsCalibration.evaluate_run(basin, folder / "Current.dss", "Current")
+print(stats[["element", "gage", "n_compared", "nse", "peak_timing_error_min"]])
+```
+
+For each assigned gage, the run must contain one FLOW and one FLOW-OBSERVED
+series for the element with matching units. Multiple DSS date blocks can represent one series. Different locations or intervals remain ambiguous. The gage name comes from the
+basin file. The comparison uses the observed series saved with the run.
+Recompute the run after changing gage assignments.
+
+Pass `start` and `end` to restrict the comparison to an inclusive window.
+For other data sources, pass two flow Series with datetime indexes to
+`HmsCalibration.fit_statistics(simulated, observed)`. Scores use finite pairs at matching timestamps. Positive timing error means a late
+simulated peak. Positive percent bias means overprediction for positive observed
+totals. Undefined ratios return NaN.
+
+- Pass an inclusive `expected_index` (a pandas DatetimeIndex) to either function
+  to count gaps absent from both series. Without a grid, `coverage` uses the
+  union of available timestamps. Check `n_unpaired`, `observed_peak_paired`
+  and `simulated_peak_paired` before interpreting paired peaks. An omitted
+  observed peak can leave a perfect NSE on the remaining timestamps.
+- `volume_error_pct` integrates instantaneous flows by the trapezoidal rule
+  on a complete regular grid. Missing pairs or nonpositive observed volume
+  give NaN. Supply the actual run grid to detect shared gaps.
+- `mkge` is one minus the Euclidean distance of correlation (`mkge_r`),
+  mean ratio (`mkge_beta`) and coefficient-of-variation ratio (`mkge_gamma`)
+  from (1, 1, 1). Ratios use simulated over observed. Use positive means
+  and nonconstant series for this metric.
+- `peak_weighted_rmse` weights each squared error by half of one plus the
+  observed flow divided by its mean. This diagnostic requires nonnegative
+  observations and a positive observed mean. For the method definitions see
+  [HEC-HMS goodness-of-fit indices](https://www.hec.usace.army.mil/confluence/hmsdocs/hmstrm/optimization/goodness-of-fit-indices).
+
+## Compute a Simplex optimization trial
+
+Use a fresh working copy. HEC-HMS can rewrite project files during computation.
+This example uses the Castro Current run, its full control window, and Pacific
+standard time (UTC−8). Each tuple specifies the element, method category,
+parameter, initial value, lower bound and upper bound.
+
+```python
+project = folder / "castro.hms"
+variables = [
+    ("Subbasin-3", "Loss Rate", "Constant Loss Rate", 0.14, 0.05, 0.30),
+    ("Subbasin-4", "Loss Rate", "Constant Loss Rate", 0.14, 0.04, 0.40),
+]
+HmsOptimization.create_trial(
+    project, "Current", "Fit", "Outlet", variables,
+    gmt_offset_ms=-28800000, max_iterations=30,
+)
+summary = HmsOptimization.compute_trial(
+    project, "Fit", HmsExamples.get_install_path(version)
+)
+print(summary["converged"], summary["variables"], summary["best_retained"])
+```
+
+The project version selects the trial format. HMS 4.13 stores the scoring
+window in the objective function. HMS 4.14 uses a separate objective target.
+Use the matching HMS installation to compute the trial. For a portable build,
+set `HEC_HMS_HOME` to the trusted installation directory before starting Python.
+Use a separate working copy per job. Trial computation locks the log, DSS and
+results files and requires fresh, standard destinations (`Fit.log`, `Fit.dss`
+and `results/OPT_Fit.results` for Fit). Resolve zero precipitation depth entries
+in the working copy before opening it. HMS 4.x can clear those values on save,
+so the trial stops before launch and leaves the precipitation unchanged.
+
+Trial creation accepts existing basin parameter keys in Loss Rate, Transform, Baseflow or Channel Route. It supports one flow target, peak-weighted RMS
+error and instance-zero variables. Use a new trial name for each search.
+To inspect an existing result, call
+`HmsOptimization.read_results(folder / "results" / "OPT_Fit.results")`.
+
+A completed search can reach its iteration limit before convergence.
+Treat `reported_objective` as the raw HMS summary. It may describe a different
+evaluation from the variables' `final` values. The trial DSS flow can also
+represent the last evaluation. In Castro tests on both versions, the 30-iteration
+summary was 222.59 while the best retained point scored about 54.98.
+Use `best_retained["values"]` in variable order only after checking convergence
+and constraints (each variable must have `in_bounds=True`). Missing bounds or a missing retained point leave both bound flags unset. Replay that point in a separate simulation before ranking trials.
+A retained value within 1% of the allowed span of either bound sets
+`near_bound`. This flag calls for sensitivity testing.
+
+```python
+history = HmsOptimization.get_history(
+    folder / "results" / "OPT_Fit.results", folder / "Fit.dss"
+)
+print(history.groupby("record").size())
+```
+
+Keep each curve's DSS ordinates. Objective and variable curves can differ in
+length. Their row numbers cannot establish a common evaluation identity.
+
+## Reproduce the comparisons
+
+From a checkout with the package installed, use new output directories.
+
+```bash
+python examples/calibration_replay.py replay-output
+python examples/calibration_transfer.py transfer-output --version 4.14
+```
+
+The replay requires 4.13 and 4.14. It varies only the Subbasin-4 lower bound
+(0.04 and 0.01 in/hr). It checks convergence, compares retained parameters and
+nine flow series exactly across versions, and allows 0.001 cfs between each
+retained objective and its independent replay. The output includes trial files,
+DSS histories, scores and a SHA-256 manifest. Castro has missing precipitation
+at the Fire Dept. gage that HMS fills with zero. Agreement on this event
+does not establish predictive accuracy.
+
+The transfer example runs either version. It selects a common constant loss
+rate (0.04, 0.14 or 0.24 in/hr) by mean raw NSE on one donor project, then
+scores the other project and its original settings. It reverses the roles
+of Castro and Tenk, keeping all four Tenk gages together. Each donor receives
+three searches by direct simulation. The original sample settings may already
+reflect local observations. Treat this as a workflow check on two examples.
+
+On the 4.13 and 4.14 samples, Castro selected its existing rate of 0.14 in/hr.
+Applying that rate to Tenk reduced mean NSE from 0.864 to 0.453 and reduced
+NSE at all four stations. For comparison, Tenk's best common rate on its own
+grid gave 0.679. The first 0.185 of the difference compares the original
+spatially varied rates with the best tested common rate. The remaining
+0.226 compares that common rate with Castro's choice. These comparisons
+use the same Tenk event. Tenk selected the upper grid limit of 0.24 in/hr,
+so the search did not bracket an optimum. Transferring that rate to Castro
+reduced NSE from 0.863 to 0.446.
+
+For Tifton, the script compares the original soil tension capacity (8.5 of
+9.0 inches, or 94.44% of soil storage capacity) with 60%, 70% and 90%.
+It selects by January–March NSE and evaluates from April 1 with continuous
+model state. In `scores.csv`, `is_sample` identifies the unmodified model,
+which has a blank `setting`. The `selected` row retains the original model.
+Its January–March NSE was 0.888 against 0.864 for 90%. Both the sample and
+the selected case therefore scored 0.773 in April–June.
+
+The `grid_only` row reproduces the earlier comparison that excluded the
+sample. Its winner, 90%, was the upper limit of that three-point grid.
+April–June NSE reached 0.826, while volume error rose from +9.7% to +15.0%
+and modified KGE fell from 0.836 to 0.822. The original setting was added
+to selection after inspecting those results. Use a new evaluation period
+to test the revised selection rule independently.
+
+Both examples write a SHA-256 manifest of their outputs.
+
 ## Related Topics
 
 - [API Reference: HmsResults](../api/hms_results.md) - Complete method documentation

@@ -1278,15 +1278,26 @@ JythonHms.SaveAllProjectComponents()
             bases.extend(Path(p) for p in search_paths)
 
         found: Dict[str, Path] = {}
+        def register(folder: Path) -> None:
+            if not (folder / "hms.jar").is_file():
+                return
+            previous = found.get(folder.name)
+            if previous is not None:
+                java = ("jre/bin/java.exe", "jre/bin/java", "java/bin/java.exe", "java/bin/java")
+                if any((previous / f).is_file() for f in java) or not any(
+                    (folder / f).is_file() for f in java
+                ):
+                    return
+            found[folder.name] = folder
+
         for base in bases:
             if not base.is_dir():
                 continue
             # HEC_HMS_HOME may point at an installation itself
-            if (base / "hms.jar").exists() and base.name not in found:
-                found[base.name] = base
+            register(base)
             for item in base.iterdir():
-                if item.is_dir() and (item / "hms.jar").exists() and item.name not in found:
-                    found[item.name] = item
+                if item.is_dir():
+                    register(item)
 
         def sort_key(name: str):
             parsed = HmsJython._parse_version_text(name)

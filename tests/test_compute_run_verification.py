@@ -578,10 +578,19 @@ def event(text):
 
 def fake_execute_script(script_content, hms_exe_path, working_dir=None, **kwargs):
     event("exec-start")
-    time.sleep(hold)
+    if mode == "wait-for-b":
+        # Require B to finish while A still holds its output locks. Child
+        # interpreter startup can exceed the old two-second sleep on Windows.
+        deadline = time.monotonic() + timeout
+        while "exec-end B" not in events.read_text():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Independent run B could not finish during A")
+            time.sleep(0.05)
+    else:
+        time.sleep(hold)
     if mode == "crash":
         os._exit(3)                      # dies holding the lock, log moved aside
-    if mode == "write":
+    if mode in ("write", "wait-for-b"):
         log, dss, _ = HmsCmdr._run_output_files(working_dir, run)
         log.write_bytes(Path(log_src).read_bytes())
         dss.write_bytes(f"results of {label}".encode())
@@ -658,12 +667,19 @@ def test_overlapping_computes_of_the_same_run_are_serialized(project, tmp_path):
 def test_independent_runs_in_one_project_are_not_serialized(project, tmp_path):
     """Jan 96 storm and Future have their own log and DSS files."""
     events = tmp_path / "events.txt"
-    a = _child(tmp_path, project, TENK, "A", "write", 2.0, events, log_src=TENK_FINISHED)
+    a = _child(tmp_path, project, TENK, "A", "wait-for-b", 0, events, log_src=TENK_FINISHED)
     _wait_for(events, "exec-start A")
     b = _child(tmp_path, project, FUTURE, "B", "write", 0.2, events, log_src=CASTRO_FUTURE_FINISHED)
-    for proc in (a, b):
-        out, err = proc.communicate(timeout=120)
-        assert proc.returncode == 0, err
+    try:
+        _, err = b.communicate(timeout=120)
+        assert b.returncode == 0 and "exec-end B" in _events(events), err
+        _, err = a.communicate(timeout=120)
+        assert a.returncode == 0, err
+    finally:
+        for proc in (a, b):
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
     seq = _events(events)
     assert seq.index("exec-end B") < seq.index("exec-end A")   # B ran while A ran
     assert {"result-True A", "result-True B"} <= set(seq)

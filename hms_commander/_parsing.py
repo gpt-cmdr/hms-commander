@@ -111,7 +111,7 @@ class HmsFileParser:
             'Junction-1'
         """
         elements = {}
-        pattern = rf'{block_keyword}:\s*(.+?)\n(.*?)End:'
+        pattern = rf'{block_keyword}:\s*(.+?)\n(.*?)(?m:^[ \t]*End:[ \t]*\r?$)'
         matches = re.findall(pattern, content, re.DOTALL | re.IGNORECASE)
 
         for match in matches:
