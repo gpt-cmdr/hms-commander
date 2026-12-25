@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `length_2d_ft` in the rivers GeoJSON of `HmsGeo` is null when the length cannot be determined, with the
+  reason in the new property `length_2d_ft_note` and in a warning. Other rivers in the file keep their
+  length. This applies when the CRS is unknown or does not state a position on the earth, when the
+  coordinates do not fit the CRS, when the longitudes of a river jump across 180°, and when pyproj
+  (`pip install hms-commander[gis]`) is missing, also for models in feet, because the unit of the CRS is
+  then not known. Map units were written before.
+
+### Fixed
+
+- **`length_2d_ft` in the rivers GeoJSON of `HmsGeo.extract_all_gis()` and `HmsGeo.create_geojson_rivers()` was
+  the length in map units (0.1.0 to 0.7.0).** Models in feet, such as those in State Plane feet, were right
+  and keep their values. In every other CRS the property is now the length on the ground in feet.
+  In a CRS in meters, such as UTM, it was in meters: 3.28 times too small. In longitude/latitude it was in
+  degrees, and 0 for rivers shorter than 0.005° (about 1,800 ft from north to south). Export these files
+  again. HEC-HMS files are not affected.
+- The geospatial guide and the `.geo` file page called a method that does not exist
+  (`HmsGeo.export_all_geojson`; it is `extract_all_gis`), named two Texas State Plane zones wrongly, and
+  passed `crs_epsg="EPSG:4326"` to convert an export for web maps. `crs_epsg` only states the CRS the model
+  is in. The `HmsGeo` docstrings said that it had a default; it is required.
+
 ## [0.7.0] - 2026-12-19
 
 ### Added
