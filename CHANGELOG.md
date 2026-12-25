@@ -34,6 +34,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Java backend's dependencies only. The engine requires only numpy and pandas, with no
   version pins.
 
+### Changed
+
+- `length_2d_ft` in the rivers GeoJSON of `HmsGeo` is null when the length cannot be determined, with the
+  reason in the new property `length_2d_ft_note` and in a warning. Other rivers in the file keep their
+  length. This applies when the CRS is unknown, does not state a position on the earth or is in radians,
+  when a point cannot be transformed to a finite position on the earth, when the longitude of a river in
+  longitude/latitude jumps by more than 180° between two points, and when pyproj
+  (`pip install "hms-commander[gis]"`) is missing, also for models in feet, because the unit of the CRS is
+  then not known. Map units were written before.
+- A river with fewer than two points, or with a coordinate or height that is missing, not a number or not
+  finite, stays in the rivers GeoJSON with its properties, but with a null geometry, a null length and the
+  reason. Before, such a river stopped the export, was written as an invalid line of length 0, or put `NaN`
+  into the file, which other programs then could not read at all. As before, the export writes straight
+  into its target, so a disk that fills up meanwhile leaves an incomplete file. Two exports to the same file at the
+  same time can also damage it, as before: run them one after the other.
+
 ### Fixed
 
 - **`write_timeseries` on the Java backend silently moved values** when the times did not
@@ -50,6 +66,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Native reads of a record of another kind** (`read_timeseries` or `read_grid` on a
   paired-data or time-series pathname) raised the engine's `DssUnsupportedRecordError`
   (a `RuntimeError`); they now raise `ValueError`, as the Java backend does.
+- **`length_2d_ft` in the rivers GeoJSON of `HmsGeo.extract_all_gis()` and `HmsGeo.create_geojson_rivers()` was
+  the length in map units (0.1.0 to 0.7.0).** Models in feet, such as those in State Plane feet, keep their
+  values: the length on the map in the model's own feet, without a correction for the scale of the map
+  projection. In every other CRS the property is now the length on the ground in feet of 0.3048 m.
+  In a CRS in meters, such as UTM, it was in meters: 3.28 times too small. In longitude/latitude it was in
+  degrees, and 0 for rivers shorter than 0.005° (about 1,800 ft from north to south). Export the files of
+  such models again, with `crs_epsg` set to the CRS that the model is in; the export does not convert
+  coordinates. Multiplying the old lengths gives lengths on the map, not on the ground. A null length is
+  missing, not 0: `length_2d_ft_note` states why. HEC-HMS models and results are not affected.
+- The geospatial guide and the `.geo` file page called a method that does not exist
+  (`HmsGeo.export_all_geojson`; it is `extract_all_gis`), named two Texas State Plane zones wrongly, and
+  passed `crs_epsg="EPSG:4326"` to convert an export for web maps. `crs_epsg` only states the CRS the model
+  is in. The `HmsGeo` docstrings said that it had a default; it is required.
 
 ### Added
 

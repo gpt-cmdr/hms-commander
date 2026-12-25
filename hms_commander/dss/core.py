@@ -2168,28 +2168,41 @@ class DssCore:
                 "What works: write the same times to a DSS7 file (dss_version=7, or a new or "
                 "existing DSS7 file), where HEC-DSS keeps them.")
 
-    #: Text of the engine's refusal of ``times=``: value index, given and expected time.
+    #: Text of the engine's refusal of ``times=``: value index, given and expected time
+    #: (the second wording is that of engines after 0.1.2).
     _ENGINE_TIMES_REFUSAL = re.compile(
-        r"value (\d+) is at (\S+), expected (\S+)")
+        r"value (\d+) is at (\S+), (?:expected|but HEC-DSS reads it back at) (\S+)")
+    #: Refusals of engines after 0.1.2 that name the first value out of place but not where
+    #: HEC-DSS stores it.
+    _ENGINE_VALUE_REFUSAL = re.compile(
+        r"reads back with values (\d+) and \d+ at one time|value (\d+) of (?:this|a) .*series")
 
     @staticmethod
     def _calendar_refusal(pathname: str, e_part: str, stamps: np.ndarray, i: int,
                           stored_at: Optional[Any], version: Optional[int],
-                          dss6_keeps: bool = False) -> ValueError:
+                          dss6_keeps: bool = False,
+                          engine_message: Optional[str] = None) -> ValueError:
         """The error for a calendar series HEC-DSS would not keep (see
         ``_check_regular_stamps``): which value, where HEC places it, and what works.
         ``dss6_keeps``: the refused input is a single value that a DSS6 file keeps at its
-        given time (``_DSS6_SINGLE_VALUE_UNITS``), so writing it to DSS6 works."""
-        given = pd.Timestamp(stamps[min(i, len(stamps) - 1)])
-        if stored_at is None:
-            where = "would not store it at all"
+        given time (``_DSS6_SINGLE_VALUE_UNITS``), so writing it to DSS6 works.
+        ``engine_message``: the engine's refusal; quoted when ``stored_at`` is unknown.
+        ``i`` is -1 when that refusal does not say which value is out of place."""
+        if stored_at is not None:
+            where = f"HEC-DSS places it at {pd.Timestamp(stored_at)}"
+        elif engine_message:
+            where = f"the engine reports: {engine_message}"
         else:
-            where = f"places it at {pd.Timestamp(stored_at)}"
-        what = "this value" if len(stamps) == 1 else f"value {i}"
+            where = "HEC-DSS would not store it at all"
+        if i < 0:
+            subject = "these times do"
+        else:
+            what = "this value" if len(stamps) == 1 else f"value {i}"
+            given = pd.Timestamp(stamps[min(i, len(stamps) - 1)])
+            subject = f"{what} (given at {given}) does"
         message = [
             f"Refused before writing {pathname!r}: HEC-DSS keeps a {e_part} series on its "
-            f"calendar placement from the first time, and {what} (given at {given}) does not "
-            f"fit it: HEC-DSS {where}.",
+            f"calendar placement from the first time, and {subject} not fit it: {where}.",
         ]
         if dss6_keeps:
             message.append(
@@ -2230,7 +2243,8 @@ class DssCore:
         """Write ``stamps`` to a temporary file of ``version`` with the engine and read them
         back. Returns ``(i, stored_at, engine_message)``: ``i`` is None when every value
         comes back at its time; otherwise the first value that does not, where HEC-DSS
-        stores it (None if nowhere), and the engine's refusal text if it refused."""
+        stores it (None if nowhere or not stated), and the engine's refusal text if it
+        refused. ``i`` is -1 when that text does not name a value."""
         sync = {"sync": "none"} if _backend.takes_keyword(dc.write_timeseries, "sync") else {}
         with tempfile.TemporaryDirectory(prefix="hms-commander-dss-times-") as folder:
             probe = str(Path(folder) / "times.dss")
@@ -2245,7 +2259,8 @@ class DssCore:
                 found = DssCore._ENGINE_TIMES_REFUSAL.search(str(exc))
                 if found:
                     return int(found.group(1)), np.datetime64(found.group(3)), str(exc)
-                return 0, None, str(exc)
+                found = DssCore._ENGINE_VALUE_REFUSAL.search(str(exc))
+                return (int(found.group(1) or found.group(2)) if found else -1), None, str(exc)
             back = dc.read_timeseries(probe, check_path)
         got_times = back.index.to_numpy(dtype="datetime64[s]")
         got_values = back["value"].to_numpy(dtype=np.float64)
@@ -2294,15 +2309,8 @@ class DssCore:
             return
         if i is None:
             return
-        if stored_at is None and engine_message:
-            remedy = ("In a DSS6 file HEC-DSS keeps this single value at its given time, so "
-                      "writing it to a DSS6 file works." if dss6_keeps else
-                      "Changing the DSS version does not help.")
-            raise ValueError(
-                f"Refused before writing {pathname!r}: HEC-DSS would not keep these "
-                f"{e_part} times ({engine_message}). {remedy}")
         raise DssCore._calendar_refusal(pathname, e_part, stamps, i, stored_at, version,
-                                        dss6_keeps=dss6_keeps)
+                                        dss6_keeps=dss6_keeps, engine_message=engine_message)
 
     @staticmethod
     @log_call

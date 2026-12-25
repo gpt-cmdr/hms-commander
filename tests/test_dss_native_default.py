@@ -12,7 +12,9 @@ without the engine.
 from __future__ import annotations
 
 import logging
+import re
 import tempfile
+from importlib import metadata
 
 import numpy as np
 import pandas as pd
@@ -142,25 +144,33 @@ SHIFTED = {
         "1WEEK", pd.date_range("2019-12-30", periods=4, freq="7D"), "value 0"),
 }
 
-#: DSS6 yearly times HEC keeps but engine 0.1.2's DSS6 writer refuses (engine gap for 0.1.3).
+#: DSS6 yearly times HEC keeps but engine 0.1.2's DSS6 writer refuses, and its reader places
+#: a day early. Fixed in engine 0.1.3.
 ENGINE_DSS6_YEARLY_GAP = {"yearly, 15 June across a leap year"}
+
+
+def _engine_has_yearly_gap():
+    try:
+        installed = metadata.version("ras-commander-fast-dss")
+    except metadata.PackageNotFoundError:
+        return False
+    return tuple(int(n) for n in re.findall(r"\d+", installed)[:3]) < (0, 1, 3)
 
 
 @pytest.mark.parametrize("version", [7, 6])
 @pytest.mark.parametrize("case", list(KEPT))
 def test_times_hec_keeps_are_written_and_read_back_exactly(backend, tmp_path, case, version):
     e_part, times = KEPT[case]
-    if backend == "native" and version == 6 and case in ENGINE_DSS6_YEARLY_GAP:
+    gap = version == 6 and case in ENGINE_DSS6_YEARLY_GAP and _engine_has_yearly_gap()
+    if backend == "native" and gap:
         with pytest.raises(ValueError, match="not regular"):
             HmsDss.write_timeseries(tmp_path / "gap.dss", f"//G/FLOW//{e_part}/OBS/", times,
                                     np.arange(len(times), dtype=float), dss_version=6)
-        pytest.xfail("engine 0.1.2 refuses DSS6 yearly times HEC keeps (engine gap for 0.1.3)")
+        pytest.xfail("engine 0.1.2 refuses DSS6 yearly times HEC keeps (fixed in 0.1.3)")
     target = tmp_path / "kept.dss"
     values = np.arange(len(times), dtype=float) + 0.5
     HmsDss.write_timeseries(target, f"//G/FLOW//{e_part}/OBS/", times, values, dss_version=version)
-    # Engine 0.1.2's DSS6 reader also places these yearly values a day early (engine gap);
-    # HEC Monolith's reader is the reference for them.
-    gap = version == 6 and case in ENGINE_DSS6_YEARLY_GAP
+    # With engine 0.1.2 only HEC Monolith's reader is a reference for the gap cases.
     _assert_kept(target, times, values, version, native_reader=not gap)
 
 
@@ -226,7 +236,7 @@ def test_dss6_yearly_up_to_the_leap_boundary_is_kept(backend, tmp_path, times):
     target = tmp_path / "edge6.dss"
     values = np.arange(3, dtype=float) + 1
     HmsDss.write_timeseries(target, "//G/FLOW//1YEAR/OBS/", times, values, dss_version=6)
-    _assert_kept(target, times, values, 6, native_reader=False)
+    _assert_kept(target, times, values, 6, native_reader=not _engine_has_yearly_gap())
 
 
 def test_java_moves_dss6_yearly_from_late_in_a_leap_year_without_the_check(tmp_path, monkeypatch):
@@ -390,6 +400,20 @@ def test_the_version_advice_in_each_refusal_is_true(backend, tmp_path, case):
         target = tmp_path / "advised.dss"
         HmsDss.write_timeseries(target, path, times, values, dss_version=other)
         _assert_kept(target, times, values, other)
+
+
+def test_an_unknown_engine_refusal_is_quoted_without_naming_a_value(monkeypatch):
+    class Refuses:
+        create = read_timeseries = staticmethod(lambda *a, **k: None)
+
+        @staticmethod
+        def write_timeseries(*args, **kwargs):
+            raise ValueError("some new wording")
+
+    monkeypatch.setattr(_backend, "_maybe_native", lambda: Refuses())
+    stamps = _times("2020-03-01", "2020-04-01").to_numpy(dtype="datetime64[s]")
+    with pytest.raises(ValueError, match="these times do not fit it.*some new wording"):
+        DssCore._check_regular_stamps("//G/FLOW//1MON/OBS/", "1MON", stamps)
 
 
 def test_irregular_check_names_the_remedy():

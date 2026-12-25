@@ -332,20 +332,22 @@ HmsGeo.create_geojson_rivers(
 
 ```python
 # Export everything at once
-HmsGeo.export_all_geojson(
+HmsGeo.extract_all_gis(
     basin_path="MyProject.basin",
-    output_dir="output/geojson",
     geo_path="MyProject.geo",
-    map_path="MyProject.map"
+    map_path="MyProject.map",
+    output_dir="output/geojson",
+    crs_epsg="EPSG:2278"
 )
 ```
 
 This creates:
-- `subbasins.geojson`
-- `junctions.geojson`
-- `reaches.geojson`
-- `boundaries.geojson` (if .map file provided)
-- `rivers.geojson` (if .map file provided)
+- `hms_subbasins.geojson`
+- `hms_junctions.geojson`
+- `hms_reaches.geojson`
+- `hms_diversions.geojson` (if the basin has diversions)
+- `hms_boundaries.geojson` (if .map file provided)
+- `hms_rivers.geojson` (if .map file provided)
 
 ## Complete Workflow Example
 
@@ -373,11 +375,12 @@ print(f"Project center: {lat:.4f}°N, {abs(lon):.4f}°W")
 output_dir = project_dir / "output" / "geojson"
 output_dir.mkdir(parents=True, exist_ok=True)
 
-HmsGeo.export_all_geojson(
+HmsGeo.extract_all_gis(
     basin_path=project_dir / "UrbanWatershed.basin",
-    output_dir=output_dir,
     geo_path=project_dir / "UrbanWatershed.geo",
-    map_path=project_dir / "UrbanWatershed.map"
+    map_path=project_dir / "UrbanWatershed.map",
+    output_dir=output_dir,
+    crs_epsg=crs
 )
 
 print(f"GeoJSON files exported to: {output_dir}")
@@ -487,14 +490,15 @@ Exported GeoJSON follows standard format:
 
 ```python
 # 1. Export to GeoJSON
-HmsGeo.export_all_geojson(
+HmsGeo.extract_all_gis(
     basin_path="project.basin",
-    output_dir="gis_export"
+    output_dir="gis_export",
+    crs_epsg="EPSG:2278"
 )
 
 # 2. Open in QGIS/ArcGIS
-# - Load subbasins.geojson
-# - Load reaches.geojson
+# - Load hms_subbasins.geojson
+# - Load hms_reaches.geojson
 # - Symbolize by properties (area, CN, etc.)
 # - Create maps for reports
 ```
@@ -548,7 +552,7 @@ for name in basin_elements.index:
 - `HmsGeo.create_geojson_subbasins()` - Export subbasins
 - `HmsGeo.create_geojson_boundaries()` - Export boundaries
 - `HmsGeo.create_geojson_rivers()` - Export rivers
-- `HmsGeo.export_all_geojson()` - Export all features
+- `HmsGeo.extract_all_gis()` - Export all features
 
 **Requirements**:
 - Coordinate transformations require: `pip install pyproj`
