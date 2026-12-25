@@ -84,6 +84,7 @@ def test_compute_simplex(castro):
         HmsOptimization.compute_trial(project, "Fit", folder / other)
     result = HmsOptimization.compute_trial(project, "Fit", home)
     assert result["reported_objective"] == pytest.approx(222.59, abs=0.01)
+    assert result["eligible_for_replay"] is False
     assert result["evaluations"] > 0
     assert len(result["variables"]) == 2
     assert not result["converged"]
@@ -98,6 +99,7 @@ def test_compute_simplex(castro):
     geometry = HmsOptimization.check_simplex_geometry(
         folder / "results/OPT_Fit.results", history
     )
+    assert geometry == result["geometry"]
     assert geometry["rank"] == 2 and geometry["retained_matches"] >= 2
     assert history["record"].nunique() == 3
     assert history.loc[
@@ -337,3 +339,24 @@ def test_trial_input_and_lock_guards(trial_files):
     (folder / "Fit.log").touch()
     with pytest.raises(FileExistsError):
         HmsOptimization.compute_trial(project, "Fit", runtime)
+
+
+@pytest.mark.requires_java
+@pytest.mark.requires_hms
+def test_collinear_castro_search(castro):
+    home, folder = castro
+    project = folder / "castro.hms"
+    parameters = [
+        (element, "Loss Rate", "Constant Loss Rate", 0.14, 0.02, 0.35)
+        for element in ("Subbasin-3", "Subbasin-2")
+    ]
+    with pytest.warns(UserWarning, match="Equal normalized starts"):
+        definition = HmsOptimization.create_trial(
+            project, "Current", "Fit", "Outlet", parameters,
+            gmt_offset_ms=-28800000, max_iterations=100,
+        )
+    assert definition.read_text().count("Initial Value: 0.14") == 2
+    with pytest.warns(UserWarning, match="Rank-deficient"):
+        result = HmsOptimization.compute_trial(project, "Fit", home)
+    assert result["geometry"]["rank"] == 1
+    assert not result["eligible_for_replay"]

@@ -3,6 +3,7 @@
 import math
 import re
 import time
+import warnings
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Union
@@ -214,6 +215,7 @@ def _variables(parameters, basin):
         "(?m)^(?:Subbasin|Reach|Reservoir|Junction|Diversion|Source|Sink)",
     )
     seen = set()
+    fractions = []
     lines = []
     for item in parameters:
         element, category, parameter, initial, low, high = item
@@ -242,6 +244,7 @@ def _variables(parameters, basin):
             raise ValueError(
                 f"Invalid bounds or initial value for {element} / {parameter}"
             )
+        fractions.append((initial - low) / (high - low))
         lines.extend(
             [
                 "Optimization Variable:",
@@ -259,6 +262,14 @@ def _variables(parameters, basin):
         )
     if len(seen) < 2:
         raise ValueError("Simplex requires at least two variables")
+    if len(fractions) == 2 and abs(fractions[0] - fractions[1]) <= _SPAN_TOL:
+        warnings.warn(
+            "Equal normalized starts can produce a collinear Simplex with the "
+            "lower and upper corners. Choose a different initial fraction for "
+            "one parameter if physically appropriate, then check the saved rank.",
+            UserWarning,
+            stacklevel=3,
+        )
     return lines
 
 
@@ -292,7 +303,9 @@ class HmsOptimization:
             max_iterations: Simplex iteration limit.
 
         Returns:
-            New optimizer definition path.
+            New optimizer definition path. For two variables, equal initial
+            fractions of the allowed spans trigger a warning. The supplied
+            values are preserved.
         """
         project = Path(project_file)
         name = _name(trial_name)
@@ -389,6 +402,8 @@ class HmsOptimization:
         trial_name: str,
         hms_exe_path: Union[str, Path],
         timeout: int = 3600,
+        *,
+        check_geometry: bool = True,
     ) -> dict:
         """Compute a fresh trial using the installed HMS runtime.
 
@@ -397,9 +412,14 @@ class HmsOptimization:
             trial_name: Existing optimization analysis name.
             hms_exe_path: HMS installation folder or executable.
             timeout: Execution limit in seconds.
+            check_geometry: Read the saved DSS coordinates and check search
+                rank. Set False for XML-only results without a DSS backend.
 
         Returns:
-            Parsed results including the convergence flag.
+            Parsed results including the raw HMS convergence flag, geometry
+            diagnostics and eligible_for_replay. Eligibility requires convergence,
+            full history rank and a retained point within all bounds. Skipping
+            the check leaves geometry and eligibility unset (None).
         """
         project = Path(project_file).resolve(strict=True)
         runtime = Path(hms_exe_path).resolve()
@@ -454,6 +474,22 @@ class HmsOptimization:
             summary = HmsOptimization.read_results(result)
             if summary["name"] != name:
                 raise ValueError("Unexpected optimization analysis name")
+            summary["geometry"] = None
+            summary["eligible_for_replay"] = None
+            if check_geometry:
+                if not dss.is_file():
+                    raise FileNotFoundError(dss)
+                history = HmsOptimization.get_history(result, dss)
+                geometry = HmsOptimization.check_simplex_geometry(result, history)
+                summary["geometry"] = geometry
+                summary["eligible_for_replay"] = geometry["eligible_for_replay"]
+                if geometry["rank_deficient"]:
+                    warnings.warn(
+                        "Rank-deficient Simplex history. Repeat with independent "
+                        "starting directions before ranking this result.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             return summary
 
     @staticmethod
@@ -645,7 +681,9 @@ class HmsOptimization:
             describe the first n + 1 points. A zero spread gives a ratio of None.
             start_area is the normalized triangle area for two variables and
             None otherwise. retained_matches counts matching XML vertices
-            or is None for the final-vector fallback. rank_rtol, iterations, evaluations and converged
+            or is None for the final-vector fallback. eligible_for_replay
+            requires convergence, full history rank and an in-bounds retained
+            point. rank_rtol, iterations, evaluations and converged
             record the tolerance and solver metadata.
 
         Raises:
@@ -682,6 +720,11 @@ class HmsOptimization:
             "rank_rtol": rank_rtol,
             "rank": rank,
             "rank_deficient": rank < n_variables,
+            "eligible_for_replay": (
+                summary["converged"] and rank == n_variables
+                and summary["best_retained"] is not None
+                and all(v["in_bounds"] is True for v in summary["variables"])
+            ),
             "singular_value_ratio": ratio,
             "start_rank": start_rank,
             "start_rank_deficient": start_rank < n_variables,

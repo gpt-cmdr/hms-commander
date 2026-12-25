@@ -270,8 +270,23 @@ HmsOptimization.create_trial(
 summary = HmsOptimization.compute_trial(
     project, "Fit", HmsExamples.get_install_path(version)
 )
-print(summary["converged"], summary["variables"], summary["best_retained"])
+print(summary["converged"], summary["geometry"]["rank"])
+if summary["eligible_for_replay"]:
+    print(summary["best_retained"])
 ```
+
+For two variables, compare each starting fraction
+`(initial - minimum) / (maximum - minimum)`. Equal fractions trigger a
+warning because the starting point and the two opposite bound corners
+lie on one line. HMS Commander preserves the supplied values. Choose a
+different fraction for one variable within physically justified bounds.
+
+`compute_trial` reads the saved DSS history by default. A trial is
+`eligible_for_replay` only if HMS reports convergence, the saved vectors
+span all free dimensions and the best retained vector is in bounds.
+Check `n_outside_bounds` separately for excursions during the search.
+For XML-only results, pass `check_geometry=False`. Both `geometry` and
+`eligible_for_replay` then return `None`.
 
 The project version selects the trial format. HMS 4.13 stores the scoring
 window in the objective function. HMS 4.14 uses a separate objective target.
@@ -327,9 +342,14 @@ for the rounding error relative to each bound span. Each parameter is scaled
 by its bound span. For two free parameters, three collinear starting points
 give zero triangle area. If the entire history also has rank one, the
 saved vectors explored only a line even if HMS reported convergence.
-Review the bounds and constraints and repeat with an off-line starting
-point when physically appropriate. Full rank alone does not establish
-parameter identifiability.
+Full rank alone does not establish parameter identifiability.
+
+In a Tifton sample trial, time of concentration and storage coefficient
+for subbasin 74006 each ranged from 5 to 45 hours. Starting at (20, 20)
+produced a rank-one history. Changing only the second initial value to
+12 hours produced a rank-two history. Both searches converged. Replaying
+the second solution on the calibration period gave a peak-weighted RMS
+error of 29.74 cfs. Validate on separate events before adopting the values.
 
 ## Reproduce the comparisons
 

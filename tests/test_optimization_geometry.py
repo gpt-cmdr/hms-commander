@@ -79,6 +79,7 @@ def test_rank_is_independent_of_convergence_and_objective(tmp_path, version, con
     assert result["n_variables"] == 2
     assert result["rank"] == result["start_rank"] == 1
     assert result["rank_deficient"] and result["start_rank_deficient"]
+    assert not result["eligible_for_replay"]
     assert result["singular_value_ratio"] == pytest.approx(0, abs=1e-14)
     assert result["start_area"] == pytest.approx(0)
     assert result["normalized_spans"] == [1.5, 1.5]
@@ -262,7 +263,9 @@ def test_other_history_with_same_start_and_length(tmp_path):
     for point in ["10,-1", "1010,-0.75", "510,-0.875"]:
         ET.SubElement(simplex, "Point", value="1").text = point
     tree.write(xml)
-    assert HmsOptimization.check_simplex_geometry(xml, history)["retained_matches"] == 2
+    result = HmsOptimization.check_simplex_geometry(xml, history)
+    assert result["retained_matches"] == 2
+    assert result["converged"] and not result["eligible_for_replay"]
     with pytest.raises(ValueError, match="retained"):
         HmsOptimization.check_simplex_geometry(xml, other)
 

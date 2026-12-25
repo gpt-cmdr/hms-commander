@@ -100,6 +100,8 @@ def run_case(root, version, minimum, cap):
     history.to_csv(root / "history.csv", index=False)
     if not summary["converged"]:
         raise RuntimeError(f"Search stopped without convergence in {root}")
+    if not summary["eligible_for_replay"]:
+        raise RuntimeError(f"Check saved search rank and retained bounds in {root}")
     fresh = HmsExamples.extract_project(
         "castro", version=version, output_path=root, suffix="replay"
     )
