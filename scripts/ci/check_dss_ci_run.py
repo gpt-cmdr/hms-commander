@@ -5,7 +5,7 @@ skip cleanly. This check reads the pytest JUnit report and requires:
 
 - no failures or errors;
 - the selected backend (``HMS_COMMANDER_DSS_BACKEND``) to be the one ``HmsDss`` reports;
-- the native engine to import, at the version the ``dss`` extra requires;
+- the native engine to import, at a version hms-commander requires;
 - at least the given number of *passed* tests in each named test module.
 
 Usage:

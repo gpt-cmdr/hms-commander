@@ -1,9 +1,11 @@
-"""The ``dss`` extra requests the native engine only where it has published wheels.
+"""hms-commander requests the native DSS engine, its default DSS backend, only where the
+engine publishes wheels.
 
 ras-commander-fast-dss ships abi3 wheels for CPython on Windows AMD64 and Linux
 x86_64/aarch64 in every release of the range. macOS arm64/x86_64 wheels exist in 0.3.0 but
-not in 0.1.2 or 0.2.0, so macOS has its own requirement with a 0.3.0 floor. The markers must
-match, so pip does not build the Rust sdist of this optional engine.
+not in 0.1.2 or 0.2.0, so macOS has its own requirement with a 0.3.0 floor. The engine is a
+core dependency whose markers must match, so pip does not build the Rust sdist. The ``dss``
+extra keeps the Java backend's dependencies.
 """
 from pathlib import Path
 
@@ -18,11 +20,13 @@ requirements = pytest.importorskip("packaging.requirements")
 PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 
 
+def _project():
+    return tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]
+
+
 def _engine_requirements(env):
-    """The ``dss`` extra's engine requirements that apply in ``env``."""
-    data = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
-    reqs = [requirements.Requirement(r)
-            for r in data["project"]["optional-dependencies"]["dss"]]
+    """The core engine requirements that apply in ``env``."""
+    reqs = [requirements.Requirement(r) for r in _project()["dependencies"]]
     return [r for r in reqs
             if r.name == "ras-commander-fast-dss" and r.marker.evaluate(env)]
 
@@ -30,6 +34,18 @@ def _engine_requirements(env):
 def _env(system, machine, impl="CPython"):
     return {"platform_system": system, "platform_machine": machine,
             "platform_python_implementation": impl}
+
+
+def test_engine_is_a_core_dependency_not_an_extra():
+    core = [requirements.Requirement(r) for r in _project()["dependencies"]]
+    engine = [r for r in core if r.name == "ras-commander-fast-dss"]
+    assert len(engine) == 2  # Windows/Linux and macOS
+    assert all(r.extras == set() for r in engine)
+    for extra, reqs in _project()["optional-dependencies"].items():
+        names = [requirements.Requirement(r).name for r in reqs]
+        assert "ras-commander-fast-dss" not in names, extra
+    dss = [requirements.Requirement(r).name for r in _project()["optional-dependencies"]["dss"]]
+    assert "pyjnius" in dss
 
 
 WIDE = ">=0.1.2,<0.4"
@@ -68,7 +84,7 @@ def test_macos_never_selects_a_release_without_macos_wheels(machine):
     assert macos.specifier.contains("0.3.0")
 
 
-def test_install_messages_state_the_range_of_the_extra():
+def test_install_messages_state_the_core_range():
     stated = requirements.Requirement(_backend.ENGINE_REQUIREMENT)
     (wide,) = _engine_requirements(_env("Windows", "AMD64"))
     assert (stated.name, stated.specifier) == (wide.name, wide.specifier)
