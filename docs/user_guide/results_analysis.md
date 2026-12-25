@@ -182,6 +182,74 @@ totals. Undefined ratios return NaN.
   observations and a positive observed mean. For the method definitions see
   [HEC-HMS goodness-of-fit indices](https://www.hec.usace.army.mil/confluence/hmsdocs/hmstrm/optimization/goodness-of-fit-indices).
 
+## Compare candidates on the same observations
+
+Choose the control grid and crest windows before inspecting the candidate
+scores. Supply instantaneous flow Series with identical units and time zones.
+Read the original and calibrated Castro runs from separate directories.
+
+```python
+import pandas as pd
+from hms_commander import HmsCalibration, HmsDss
+
+def outlet(folder, kind):
+    path = f"//OUTLET/{kind}/16JAN1973/5MIN/RUN:CURRENT/"
+    return HmsDss.read_timeseries(f"{folder}/Current.dss", path)["value"]
+
+observed = outlet("original", "FLOW-OBSERVED")
+original = outlet("original", "FLOW")
+calibrated = outlet("calibrated", "FLOW")
+grid = pd.date_range("1973-01-16 03:00", periods=120, freq="5min")
+scores = HmsCalibration.evaluate_candidates(
+    {"original": original, "calibrated": calibrated},
+    observed,
+    expected_index=grid,
+    event_windows={
+        "first": ("1973-01-16 06:30", "1973-01-16 08:00"),
+        "second": ("1973-01-16 09:10", "1973-01-16 10:00"),
+    },
+)
+print(scores[["candidate", "window", "nse_for_ranking", "window_complete", "interior_peaks"]])
+```
+
+Inspect the `full` row and each event. Raw NSE uses available pairs.
+A missing prediction at a valid observation disqualifies that window from
+NSE ranking. Missing observations shared by the candidates can still
+leave an eligible NSE. Inspect `missing_observed` and coverage before
+accepting the observation record. Peak and volume comparisons need
+complete windows. Peak scores require both maxima to be positive and
+strictly above both endpoints. A rising or receding limb can otherwise
+look like a crest. Peak timing also requires unique maxima. Verify units
+and flow roles yourself when the Series lack DSS metadata.
+
+## Check rainfall before comparing calibration and validation periods
+
+A longer control window can change how HMS distributes storm totals over
+earlier intervals. Compare the increments HMS wrote for the same subbasins
+in the short and extended simulations. Use interval ends, skipping the
+initial state. Here the short Castro run ends at 08:55.
+
+```python
+rain = HmsCalibration.compare_precipitation(
+    "short/Current.dss", "full/Current.dss", "Current",
+    element_names=[f"Subbasin-{i}" for i in range(1, 5)],
+    expected_index=pd.date_range("1973-01-16 03:05", periods=71, freq="5min"),
+    atol=1e-8,
+    reference_basin_file="short/Castro_1.basin",
+    candidate_basin_file="full/Castro_1.basin",
+)
+print(rain[["element", "reference_total", "candidate_total", "both_dry",
+            "eligible", "reason", "first_difference"]])
+```
+
+Two dry records can agree without testing storm behavior. Check `both_dry`.
+The tolerance is absolute per increment in the reported depth units.
+For rainfall-only simulations with no canopy, supplying both basin files
+allows the check to use canopy excess when direct precipitation is absent.
+Investigate missing or changed increments before interpreting validation
+scores. Matching depths cannot identify missing input values HMS already
+replaced with zero. Review both run logs.
+
 ## Compute a Simplex optimization trial
 
 Use a fresh working copy. HEC-HMS can rewrite project files during computation.
@@ -202,8 +270,23 @@ HmsOptimization.create_trial(
 summary = HmsOptimization.compute_trial(
     project, "Fit", HmsExamples.get_install_path(version)
 )
-print(summary["converged"], summary["variables"], summary["best_retained"])
+print(summary["converged"], summary["geometry"]["rank"])
+if summary["eligible_for_replay"]:
+    print(summary["best_retained"])
 ```
+
+For two variables, compare each starting fraction
+`(initial - minimum) / (maximum - minimum)`. Equal fractions trigger a
+warning because the starting point and the two opposite bound corners
+lie on one line. HMS Commander preserves the supplied values. Choose a
+different fraction for one variable within physically justified bounds.
+
+`compute_trial` reads the saved DSS history by default. A trial is
+`eligible_for_replay` only if HMS reports convergence, the saved vectors
+span all free dimensions and the best retained vector is in bounds.
+Check `n_outside_bounds` separately for excursions during the search.
+For XML-only results, pass `check_geometry=False`. Both `geometry` and
+`eligible_for_replay` then return `None`.
 
 The project version selects the trial format. HMS 4.13 stores the scoring
 window in the objective function. HMS 4.14 uses a separate objective target.
@@ -240,6 +323,34 @@ print(history.groupby("record").size())
 Keep each curve's DSS ordinates. Objective and variable curves can differ in
 length. Their row numbers cannot establish a common evaluation identity.
 
+### Check the dimension of the saved search
+
+```python
+geometry = HmsOptimization.check_simplex_geometry(
+    folder / "results" / "OPT_Fit.results", history
+)
+print(geometry["converged"], geometry["start_rank"], geometry["rank"])
+print(geometry["singular_value_ratio"], geometry["start_area"],
+      geometry["retained_matches"])
+```
+
+Use the XML and DSS history from the same trial. Some HMS histories omit a
+retained vertex. The check requires a majority of retained vertices to match
+or checks the final vector if the XML has no vertices. A match cannot prove
+file provenance. For single-precision histories the rank calculation accounts
+for the rounding error relative to each bound span. Each parameter is scaled
+by its bound span. For two free parameters, three collinear starting points
+give zero triangle area. If the entire history also has rank one, the
+saved vectors explored only a line even if HMS reported convergence.
+Full rank alone does not establish parameter identifiability.
+
+In a Tifton sample trial, time of concentration and storage coefficient
+for subbasin 74006 each ranged from 5 to 45 hours. Starting at (20, 20)
+produced a rank-one history. Changing only the second initial value to
+12 hours produced a rank-two history. Both searches converged. Replaying
+the second solution on the calibration period gave a peak-weighted RMS
+error of 29.74 cfs. Validate on separate events before adopting the values.
+
 ## Reproduce the comparisons
 
 From a checkout with the package installed, use new output directories.
@@ -248,6 +359,25 @@ From a checkout with the package installed, use new output directories.
 python examples/calibration_replay.py replay-output
 python examples/calibration_transfer.py transfer-output --version 4.14
 ```
+
+Before the first computation, each example writes `study.json` with the
+experiment settings, DSS backend, source hashes and SHA-256 hashes of the
+HMS JAR, Java executable and sample archive. The example and package can
+come from different checkouts. Each commit field is null when Git metadata
+is unavailable. A commit alone does not identify uncommitted changes.
+
+Check `outcome.json` for `complete` and verify `SHA256SUMS.txt` before using
+the results. With GNU Coreutils, run `sha256sum -c SHA256SUMS.txt` in the
+output directory. Discard incomplete studies, including any with a missing
+manifest. A failed study can retain partial tables.
+
+The examples check the recorded inputs again before reporting completion.
+Source hashes include the checkout's line endings.
+They fingerprint the native DSS package files, Java DSS JARs or both,
+depending on the selected backend. They also reject runs that lose subbasins
+or change observed gage assignments during computation. The record describes
+the executed design and does not establish that evaluation observations
+were kept blind.
 
 The replay requires 4.13 and 4.14. It varies only the Subbasin-4 lower bound
 (0.04 and 0.01 in/hr). It checks convergence, compares retained parameters and

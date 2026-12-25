@@ -1,7 +1,6 @@
 """Run paired Castro searches and replay each retained point in a new sample."""
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 
@@ -15,6 +14,11 @@ from hms_commander import (
     HmsOptimization,
 )
 from hms_commander._parsing import HmsFileParser
+
+if __package__:
+    from ._calibration_study import calibration_study, preserve_basin_inventory
+else:
+    from _calibration_study import calibration_study, preserve_basin_inventory
 
 VERSIONS = ("4.13", "4.14")
 
@@ -40,9 +44,10 @@ def replay(folder, home, summary):
     dss = folder / "Current.dss"
     dss.rename(folder / "shipped.dss")
     script = HmsJython.generate_compute_script(folder, "Current", save_project=False)
-    ok, out, err = HmsJython.execute_script(script, home)
-    if not ok or not dss.is_file():
-        raise RuntimeError((out, err))
+    with preserve_basin_inventory(basin):
+        ok, out, err = HmsJython.execute_script(script, home)
+        if not ok or not dss.is_file():
+            raise RuntimeError((out, err))
     grid = pd.date_range("1973-01-16 03:00", periods=120, freq="5min")
     stats = HmsCalibration.evaluate_run(basin, dss, "Current", expected_index=grid)
     row = stats.iloc[0]
@@ -86,7 +91,8 @@ def run_case(root, version, minimum, cap):
         max_iterations=cap,
     )
     (root / "definition.txt").write_bytes(trial.read_bytes())
-    summary = HmsOptimization.compute_trial(project / "castro.hms", "Fit", home)
+    with preserve_basin_inventory(project / "Castro_1.basin"):
+        summary = HmsOptimization.compute_trial(project / "castro.hms", "Fit", home)
     (root / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
     history = HmsOptimization.get_history(
         project / "results/OPT_Fit.results", project / "Fit.dss"
@@ -94,6 +100,8 @@ def run_case(root, version, minimum, cap):
     history.to_csv(root / "history.csv", index=False)
     if not summary["converged"]:
         raise RuntimeError(f"Search stopped without convergence in {root}")
+    if not summary["eligible_for_replay"]:
+        raise RuntimeError(f"Check saved search rank and retained bounds in {root}")
     fresh = HmsExamples.extract_project(
         "castro", version=version, output_path=root, suffix="replay"
     )
@@ -115,12 +123,19 @@ def run_case(root, version, minimum, cap):
 
 def experiment(output):
     """Change only the lower bound and compare identical versions of each case."""
-    output.mkdir(parents=True, exist_ok=False)
     rows = []
-    try:
-        for minimum in (0.04, 0.01):
+    bounds = (0.04, 0.01)
+    design = {
+        "project": "castro", "run": "Current", "lower_bounds_in_hr": bounds,
+        "maximum_iterations": 500, "purpose": "retained point replay",
+    }
+    with calibration_study(output, __file__, VERSIONS, design):
+        for minimum in bounds:
             cases = [
-                run_case(output / f"{version}-{minimum}", version, minimum, 500)
+                run_case(
+                    output / f"{version}-{minimum}", version, minimum,
+                    design["maximum_iterations"],
+                )
                 for version in VERSIONS
             ]
             rows.extend(row for row, _ in cases)
@@ -129,13 +144,6 @@ def experiment(output):
             for key in ("iterations", "evaluations", "rate3", "rate4", "retained"):
                 if cases[0][0][key] != cases[1][0][key]:
                     raise ValueError(f"Cross-version difference in {key}")
-    finally:
-        paths = sorted(p for p in output.rglob("*") if p.is_file())
-        with (output / "SHA256SUMS.txt").open("w", encoding="utf-8") as stream:
-            for path in paths:
-                stream.write(
-                    f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(output)}\n"
-                )
 
 
 if __name__ == "__main__":

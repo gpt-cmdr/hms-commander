@@ -1,16 +1,22 @@
 """Evaluate simulated flow at elements with observed hydrograph gages."""
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Union
 
 import numpy as np
 import pandas as pd
 
+from ._calibration_forcing import compare_precipitation as _compare_precipitation
 from ._parsing import HmsFileParser
 from .Decorators import log_call
 from .dss import HmsDss
 from .dss.catalog import parse_pathname
 from .dss.core import DssCore
+
+
+_FIT_METRICS = ("nse", "rsr", "rmse", "mae", "pbias_pct", "mkge", "peak_weighted_rmse")
+_EVENT_METRICS = ("volume_error_pct", "peak_error_pct", "peak_timing_error_min")
 
 
 def _flow(catalog, dss_file, run, element, kind):
@@ -33,8 +39,110 @@ def _flow(catalog, dss_file, run, element, kind):
     ).strip().upper()
 
 
+def _on_grid(flow, grid):
+    if (
+        not isinstance(flow, pd.Series)
+        or not isinstance(flow.index, pd.DatetimeIndex)
+        or not flow.index.is_unique
+        or flow.index.hasnans
+        or flow.index.tz != grid.tz
+    ):
+        raise ValueError("Flow series require unique timestamps in the grid time zone")
+    aligned = flow.reindex(grid).astype(float)
+    # Slice extras by the same inclusive bounds as the aligned flow.
+    extra = flow.index.difference(grid).sort_values().to_series()
+    return aligned.where(DssCore._valid_value_mask(aligned)), extra
+
+
+def _flow_metadata(series, expected):
+    units = str(series.attrs.get("units") or "").strip().upper()
+    kind = str(series.attrs.get("type") or "").strip().upper()
+    path = series.attrs.get("pathname")
+    if kind and kind != "INST-VAL":
+        raise ValueError("Expected instantaneous flow (INST-VAL)")
+    if path and parse_pathname(path)["C"].upper() != expected:
+        raise ValueError(f"Expected {expected} pathname")
+    return units, path
+
+
+def _candidate_scores(sim, obs, extra_simulated, extra_observed):
+    grid = obs.index
+    missing_obs, missing_sim = obs.isna(), sim.isna()
+    missing_required = tuple(grid[missing_sim & ~missing_obs])
+    if (missing_sim | missing_obs).all():
+        # Keep failed submissions in the comparison even when no pairs survive.
+        stats = dict.fromkeys(_FIT_METRICS + _EVENT_METRICS, np.nan)
+        stats.update(
+            n_compared=0,
+            n_simulated=sim.count(),
+            n_observed=obs.count(),
+            n_unpaired=len(grid),
+            coverage=0.0,
+            observed_peak_paired=False,
+            simulated_peak_paired=False,
+            peak_obs=np.nan,
+            peak_sim=np.nan,
+            mkge_r=np.nan,
+            mkge_beta=np.nan,
+            mkge_gamma=np.nan,
+        )
+    else:
+        stats = HmsCalibration.fit_statistics(sim, obs, expected_index=grid)
+
+    # A candidate may never shrink the set of required observations.
+    supported = (
+        stats["n_observed"] > 0
+        and not missing_required
+        and not extra_simulated
+        and not extra_observed
+    )
+    complete = stats["n_compared"] == len(grid)
+    # A boundary maximum may be a limb of a crest outside this window.
+    interior = complete and all(
+        flow.max() > max(0, flow.iloc[0], flow.iloc[-1]) for flow in (obs, sim)
+    )
+    for metric in _FIT_METRICS + _EVENT_METRICS:
+        eligible = supported and np.isfinite(stats[metric])
+        if metric in _EVENT_METRICS:
+            eligible = eligible and complete
+        if metric in ("peak_error_pct", "peak_timing_error_min"):
+            eligible = eligible and interior
+        if metric == "peak_timing_error_min":
+            # A flat or tied maximum has no unique peak time.
+            eligible = (
+                eligible
+                and len(grid) > 1
+                and all(
+                    flow.max() > 0 and (flow == flow.max()).sum() == 1
+                    for flow in (obs, sim)
+                )
+            )
+        stats[f"eligible_{metric}"] = bool(eligible)
+
+    return dict(
+        start=grid[0],
+        end=grid[-1],
+        n_expected=len(grid),
+        missing_observed=tuple(grid[missing_obs]),
+        missing_simulated=tuple(grid[missing_sim]),
+        missing_required=missing_required,
+        extra_observed=extra_observed,
+        extra_simulated=extra_simulated,
+        n_zero_observed=(obs == 0).sum(),
+        n_zero_simulated=(sim == 0).sum(),
+        observed_peak_time=obs.idxmax() if stats["n_observed"] else pd.NaT,
+        simulated_peak_time=sim.idxmax() if stats["n_simulated"] else pd.NaT,
+        window_complete=complete,
+        interior_peaks=bool(interior),
+        nse_for_ranking=stats["nse"] if stats["eligible_nse"] else np.nan,
+        **stats,
+    )
+
+
 class HmsCalibration:
     """Compare flow hydrographs using the same timestamps for every metric."""
+
+    compare_precipitation = staticmethod(_compare_precipitation)
 
     @staticmethod
     @log_call
@@ -163,6 +271,115 @@ class HmsCalibration:
             else np.nan,
             "peak_timing_error_min": (s.idxmax() - o.idxmax()).total_seconds() / 60,
         }
+
+    @staticmethod
+    @log_call
+    def evaluate_candidates(
+        candidates: Mapping[str, pd.Series],
+        observed: pd.Series,
+        *,
+        expected_index: pd.DatetimeIndex,
+        event_windows: Mapping[str, tuple[str | pd.Timestamp, str | pd.Timestamp]]
+        | None = None,
+    ) -> pd.DataFrame:
+        """Compare candidate hydrographs on one fixed observation grid.
+
+        Args:
+            candidates: Names mapped to simulated instantaneous flow series
+                with unique datetime indexes.
+            observed: One observed series in the same units and time zone.
+                Verify the units and sampling convention before calling.
+            expected_index: Complete, increasing, regularly spaced timestamps
+                specified independently of the flow records.
+            event_windows: Optional names mapped to inclusive (start, end)
+                timestamps on the grid. Specify one window per crest in advance.
+
+        Returns:
+            One row per ``candidate`` and ``window``, including the whole grid
+            (``full``). Each row gives ``start``, ``end``, ``n_expected`` and
+            zero counts (``n_zero_observed`` and ``n_zero_simulated``).
+            Raw ``fit_statistics`` columns use available pairs. Rank by
+            ``nse_for_ranking`` or filter on ``eligible_<metric>`` first.
+            Each fit metric must be finite and cover every valid observation
+            in its window. Ineligible NSE values are NaN in ``nse_for_ranking``.
+            Peak and volume errors also require complete grid coverage
+            (``window_complete``). Both peaks must be positive and
+            interior for peak metrics. Timing also requires unique maxima.
+            Reported units and pathnames come from optional Series metadata.
+            Conflicting units, DSS types or flow roles raise ValueError.
+
+            ``missing_observed`` and ``missing_simulated`` list absent timestamps,
+            nonfinite values and HEC-DSS missing values on the expected grid.
+            ``missing_required`` lists gaps in predictions at valid observations.
+            ``extra_observed`` and ``extra_simulated`` list off-grid timestamps,
+            which exclude the row from ranking. Named windows consider only
+            timestamps within their bounds. ``observed_peak_time`` and
+            ``simulated_peak_time`` use each series independently, earliest first.
+
+        Raises:
+            ValueError: Invalid grid, flow index, candidate set or event window.
+
+        Example:
+            >>> import pandas as pd
+            >>> from hms_commander import HmsCalibration
+            >>> grid = pd.date_range("2020-01-01", periods=3, freq="h")
+            >>> obs = pd.Series([1, 9, 2], index=grid)
+            >>> result = HmsCalibration.evaluate_candidates(
+            ...     {"base": obs, "gap": obs.drop(grid[1])}, obs, expected_index=grid
+            ... )
+            >>> result["eligible_nse"].tolist()
+            [True, False]
+        """
+        if (
+            not isinstance(expected_index, pd.DatetimeIndex)
+            or expected_index.empty
+            or expected_index.hasnans
+            or not expected_index.is_unique
+            or not expected_index.is_monotonic_increasing
+            or expected_index.to_series().diff().nunique() > 1
+        ):
+            raise ValueError("Expected grid must be nonempty, increasing and regular")
+        if not isinstance(candidates, Mapping) or not candidates:
+            raise ValueError("Provide a mapping of at least one named candidate")
+
+        windows = {"full": slice(None)}
+        for name, bounds in (event_windows or {}).items():
+            start, end = map(pd.Timestamp, bounds)
+            if (
+                name == "full"
+                or start not in expected_index
+                or end not in expected_index
+                or start > end
+            ):
+                raise ValueError(
+                    "Use a window name other than 'full' and ordered endpoints on the grid"
+                )
+            windows[name] = slice(start, end)
+
+        obs, extra_obs = _on_grid(observed, expected_index)
+        rows = []
+        obs_units, obs_path = _flow_metadata(observed, "FLOW-OBSERVED")
+        known_units = {obs_units} if obs_units else set()
+        for candidate, series in candidates.items():
+            sim, extra_sim = _on_grid(series, expected_index)
+            units, path = _flow_metadata(series, "FLOW")
+            if units:
+                known_units.add(units)
+            if len(known_units) > 1:
+                raise ValueError("Incompatible flow units across hydrographs")
+            for window, period in windows.items():
+                scores = _candidate_scores(
+                    sim.loc[period],
+                    obs.loc[period],
+                    tuple(extra_sim.loc[period]),
+                    tuple(extra_obs.loc[period]),
+                )
+                rows.append(dict(
+                    candidate=candidate, window=window, observed_units=obs_units,
+                    simulated_units=units, observed_pathname=obs_path,
+                    simulated_pathname=path, **scores,
+                ))
+        return pd.DataFrame(rows)
 
     @staticmethod
     @log_call

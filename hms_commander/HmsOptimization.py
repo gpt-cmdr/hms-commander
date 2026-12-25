@@ -3,18 +3,25 @@
 import math
 import re
 import time
+import warnings
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Union
 
+import numpy as np
 import pandas as pd
 
 from ._parsing import HmsFileParser
 from ._run_lock import OutputLock, remaining
 from .Decorators import log_call
-from .dss import HmsDss
+from .dss import DssCore, HmsDss
+from .dss.catalog import parse_pathname
 from .HmsCalibration import HmsCalibration
 from .HmsJython import HmsJython
+
+
+# Allow for single-precision DSS values when comparing points with XML values.
+_SPAN_TOL = 1e-6
 
 
 def _name(name):
@@ -62,12 +69,153 @@ def _finite(value):
     return float(value)
 
 
+def _coordinate_identity(node, variable, label, trial_name):
+    """Verify one explicitly free variable and its DSS evaluation record."""
+    if node.get("locked") != "false":
+        raise ValueError(f"{label} is locked or has unknown lock status")
+    required = (
+        "ElementName",
+        "InitialValue",
+        "EvaluationValueRecord",
+        "EvaluationValueRecord/DssPathname",
+    )
+    if any(len(node.findall(key)) != 1 for key in required):
+        raise ValueError(f"Missing or ambiguous variable metadata for {label}")
+    element = (variable["element"] or "").strip().upper()
+    parameter = variable["parameter"].strip().upper()
+    path = variable["pathname"].upper()
+    DssCore._check_pathname_format(path)
+    parts = parse_pathname(path)
+    if (
+        not element
+        or not parameter
+        or parts["B"] != element
+        or not re.fullmatch(r"EVALUATION-.+", parts["C"])
+        or parts["C"] == "EVALUATION-UNDEFINED"
+        or parts["F"] != "OPT:" + trial_name.upper()
+    ):
+        raise ValueError(f"Mismatched variable identity for {label}")
+    return (element, parameter), path
+
+
+def _normalized_history(root, summary, history):
+    """Check the XML identities and saved ordinates before forming vectors."""
+    variables = summary["variables"]
+    nodes = root.findall(".//OptimizationVariable")
+    if len(nodes) != len(variables) or len(variables) < 2:
+        raise ValueError("Expected one set of at least two Simplex variables")
+    if len(root.findall("AnalysisName")) != 1 or not summary["name"]:
+        raise ValueError("Expected one optimization analysis name")
+    sources = [node.findall("EvaluationValueRecord/DssFileName") for node in nodes]
+    if any(sources) and (
+        any(len(source) != 1 or not source[0].text for source in sources)
+        or len({source[0].text for source in sources}) != 1
+    ):
+        raise ValueError("Expected variable histories from one DSS file")
+    fields = {"record", "pathname", "ordinate", "value"}
+    if (
+        not isinstance(history, pd.DataFrame)
+        or not history.columns.is_unique
+        or not fields.issubset(history.columns)
+    ):
+        raise ValueError("Expected unique record, pathname, ordinate and value columns")
+    labels = [f"variable_{i}" for i in range(len(variables))]
+    if not history["record"].isin([*labels, "objective"]).all():
+        raise ValueError("Unexpected evaluation history record")
+
+    columns, resolution = [], []
+    single_precision = True
+    paths = {(summary["objective_pathname"] or "").upper()}
+    identities = set()
+    for label, node, var in zip(labels, nodes, variables, strict=True):
+        identity, path = _coordinate_identity(node, var, label, summary["name"])
+        if identity in identities or path in paths:
+            raise ValueError(f"Duplicate variable identity or pathname for {label}")
+        identities.add(identity)
+        paths.add(path)
+        low, high = var["minimum"], var["maximum"]
+        if (
+            low is None
+            or high is None
+            or not math.isfinite(high - low)
+            or not (low < high and low <= var["initial"] <= high)
+        ):
+            raise ValueError(f"Invalid bounds or initial value for {label}")
+
+        curve = history.loc[history["record"] == label]
+        if curve.empty or not curve["pathname"].eq(var["pathname"]).fillna(False).all():
+            raise ValueError(f"Missing or mismatched history pathname for {label}")
+        if any(curve[key].dtype.kind not in "iuf" for key in ("ordinate", "value")):
+            raise ValueError(f"Expected numeric ordinates and values for {label}")
+        x = curve["ordinate"].to_numpy(dtype=float, na_value=np.nan)
+        y = curve["value"].to_numpy(dtype=float, na_value=np.nan)
+        if (columns and len(x) != len(columns[0])) or not np.array_equal(
+            x, np.arange(1, len(x) + 1)
+        ):
+            raise ValueError(
+                f"Expected aligned consecutive ordinates from 1 for {label}"
+            )
+        if not DssCore._valid_value_mask(y).all():
+            raise ValueError(f"Missing or nonfinite parameter value for {label}")
+        if np.all(y == y[0]):
+            raise ValueError(f"Constant parameter history for {label}")
+        # Bound the rounding error in each stored coordinate before scaling.
+        saved = y.astype(np.float32)
+        single_precision &= np.array_equal(saved.astype(float), y)
+        error = np.abs(np.spacing(saved).astype(float)) / 2
+        resolution.append(error / (high - low))
+        if abs(y[0] - var["initial"]) > max(error[0], _SPAN_TOL * (high - low)):
+            raise ValueError(f"History does not match the initial value for {label}")
+        columns.append((y - low) / (high - low))
+
+    points = np.column_stack(columns)
+    if len(points) < len(variables) + 1:
+        raise ValueError("Too few saved points to check the starting simplex")
+    if len(points) not in (summary["evaluations"], summary["evaluations"] - 1):
+        raise ValueError("Saved point count is inconsistent with the evaluation count")
+    if not np.isfinite(points).all():
+        raise ValueError("Nonfinite normalized parameter values")
+    resolution = np.column_stack(resolution)
+    low = np.array([v["minimum"] for v in variables])
+    span = np.array([v["maximum"] for v in variables]) - low
+    retained = [
+        np.array([float(v) for v in node.text.split(",")]) for node in root.findall("Search/Simplex/Point")
+    ]
+    # Some real HMS runs omit one retained vertex from the saved history.
+    targets = retained or [np.array([v["final"] for v in variables])]
+    matches = sum(
+        bool(np.any(np.all(
+            np.abs(points - (target - low) / span) <= np.maximum(_SPAN_TOL, resolution),
+            axis=1,
+        )))
+        for target in targets
+    )
+    if matches <= len(targets) // 2:
+        raise ValueError("History does not match retained or final XML parameter vectors")
+    # A higher-precision table can resolve differences below a float32 step.
+    if not single_precision:
+        resolution.fill(0)
+    return points, resolution, matches if retained else None
+
+
+def _affine_rank(points, rtol, resolution):
+    """Return centered numerical rank and the smallest/largest singular value."""
+    offsets = points - points[0]
+    singular = np.linalg.svd(offsets - offsets.mean(axis=0), compute_uv=False)
+    # Centering cannot increase the Frobenius bound on storage error.
+    cutoff = max(rtol * singular[0], np.linalg.norm(resolution))
+    rank = int(np.count_nonzero(singular > cutoff))
+    ratio = float(singular[-1] / singular[0]) if singular[0] else None
+    return rank, ratio
+
+
 def _variables(parameters, basin):
     elements = HmsFileParser.parse_blocks(
         HmsFileParser.read_file(basin),
         "(?m)^(?:Subbasin|Reach|Reservoir|Junction|Diversion|Source|Sink)",
     )
     seen = set()
+    fractions = []
     lines = []
     for item in parameters:
         element, category, parameter, initial, low, high = item
@@ -96,6 +244,7 @@ def _variables(parameters, basin):
             raise ValueError(
                 f"Invalid bounds or initial value for {element} / {parameter}"
             )
+        fractions.append((initial - low) / (high - low))
         lines.extend(
             [
                 "Optimization Variable:",
@@ -113,6 +262,14 @@ def _variables(parameters, basin):
         )
     if len(seen) < 2:
         raise ValueError("Simplex requires at least two variables")
+    if len(fractions) == 2 and abs(fractions[0] - fractions[1]) <= _SPAN_TOL:
+        warnings.warn(
+            "Equal normalized starts can produce a collinear Simplex with the "
+            "lower and upper corners. Choose a different initial fraction for "
+            "one parameter if physically appropriate, then check the saved rank.",
+            UserWarning,
+            stacklevel=3,
+        )
     return lines
 
 
@@ -146,7 +303,9 @@ class HmsOptimization:
             max_iterations: Simplex iteration limit.
 
         Returns:
-            New optimizer definition path.
+            New optimizer definition path. For two variables, equal initial
+            fractions of the allowed spans trigger a warning. The supplied
+            values are preserved.
         """
         project = Path(project_file)
         name = _name(trial_name)
@@ -243,6 +402,8 @@ class HmsOptimization:
         trial_name: str,
         hms_exe_path: Union[str, Path],
         timeout: int = 3600,
+        *,
+        check_geometry: bool = True,
     ) -> dict:
         """Compute a fresh trial using the installed HMS runtime.
 
@@ -251,9 +412,14 @@ class HmsOptimization:
             trial_name: Existing optimization analysis name.
             hms_exe_path: HMS installation folder or executable.
             timeout: Execution limit in seconds.
+            check_geometry: Read the saved DSS coordinates and check search
+                rank. Set False for XML-only results without a DSS backend.
 
         Returns:
-            Parsed results including the convergence flag.
+            Parsed results including the raw HMS convergence flag, geometry
+            diagnostics and eligible_for_replay. Eligibility requires convergence,
+            full history rank and a retained point within all bounds. Skipping
+            the check leaves geometry and eligibility unset (None).
         """
         project = Path(project_file).resolve(strict=True)
         runtime = Path(hms_exe_path).resolve()
@@ -308,6 +474,22 @@ class HmsOptimization:
             summary = HmsOptimization.read_results(result)
             if summary["name"] != name:
                 raise ValueError("Unexpected optimization analysis name")
+            summary["geometry"] = None
+            summary["eligible_for_replay"] = None
+            if check_geometry:
+                if not dss.is_file():
+                    raise FileNotFoundError(dss)
+                history = HmsOptimization.get_history(result, dss)
+                geometry = HmsOptimization.check_simplex_geometry(result, history)
+                summary["geometry"] = geometry
+                summary["eligible_for_replay"] = geometry["eligible_for_replay"]
+                if geometry["rank_deficient"]:
+                    warnings.warn(
+                        "Rank-deficient Simplex history. Repeat with independent "
+                        "starting directions before ranking this result.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             return summary
 
     @staticmethod
@@ -326,16 +508,26 @@ class HmsOptimization:
             a retained value within 1% of the allowed range of either bound.
             Check in_bounds before replay. Both flags are None when the
             retained point or either bound is unavailable.
+
+        Raises:
+            ValueError: The result contains multiple searches or targets,
+                or does not describe a final Simplex search.
         """
-        root = ET.parse(results_file).getroot()
-        search = root.find("Search")
+        return HmsOptimization._parse_results(ET.parse(results_file).getroot())
+
+    @staticmethod
+    def _parse_results(root):
+        searches = root.findall("Search")
+        if len(searches) > 1:
+            raise ValueError("Expected exactly one Search in Simplex results")
         if (
             root.tag != "OptimizationResults"
             or root.get("status") != "Final"
-            or search is None
-            or search.get("type") != "Simplex"
+            or not searches
+            or searches[0].get("type") != "Simplex"
         ):
             raise ValueError("Expected final HMS Simplex results")
+        search = searches[0]
         variables = []
         targets = search.findall("ObjectiveTarget")
         if len(targets) > 1:
@@ -449,3 +641,96 @@ class HmsOptimization:
                 )
             )
         return pd.concat(frames, ignore_index=True)
+
+    @staticmethod
+    @log_call
+    def check_simplex_geometry(
+        results_file: Union[str, Path],
+        history: pd.DataFrame,
+        *,
+        rank_rtol: float = 1e-6,
+    ) -> dict:
+        """Check the dimension spanned by saved Simplex parameter vectors.
+
+        Normalize each coordinate as (value - minimum) / (maximum - minimum)
+        without clipping. Check the first n + 1 points and the entire history for n
+        variables. These checks describe the saved points only. Interpret them
+        separately from solver convergence and any physical constraints.
+
+        Args:
+            results_file: Final HEC-HMS 4.13 or 4.14 Simplex results XML.
+            history: Matching get_history table with record, pathname, ordinate
+                and value columns. Supply each variable's original consecutive
+                ordinates starting at 1. Objective rows are optional and ignored.
+                The first vector must match the XML initial values within 1e-6
+                of each allowed span or half a float32 spacing, whichever is
+                larger. A majority of retained XML vectors must match, or the
+                final vector when none are retained. Supported histories contain as many points
+                as reported evaluations or one fewer.
+            rank_rtol: Relative rank tolerance between 0 and 1, exclusive.
+                Count singular values of the centered normalized points above
+                this fraction of the largest and above the single-precision
+                storage error bound for each matrix.
+
+        Returns:
+            A dictionary with n_variables, n_points, normalized_spans (maximum
+            minus minimum of each normalized coordinate in XML order), and
+            n_outside_bounds counting points beyond a bound by more than 1e-6
+            of the range. rank, rank_deficient and singular_value_ratio
+            (smallest divided by largest) describe all points. The start_ keys
+            describe the first n + 1 points. A zero spread gives a ratio of None.
+            start_area is the normalized triangle area for two variables and
+            None otherwise. retained_matches counts matching XML vertices
+            or is None for the final-vector fallback. eligible_for_replay
+            requires convergence, full history rank and an in-bounds retained
+            point. rank_rtol, iterations, evaluations and converged
+            record the tolerance and solver metadata.
+
+        Raises:
+            ValueError: A variable is locked, constant or ambiguous, bounds or
+                histories are missing or inconsistent, or rank_rtol is invalid.
+
+        Example:
+            >>> from hms_commander import HmsOptimization
+            >>> xml = "results/OPT_Fit.results"
+            >>> history = HmsOptimization.get_history(xml, "Fit.dss")
+            >>> checks = HmsOptimization.check_simplex_geometry(xml, history)
+        """
+        rank_rtol = _finite(rank_rtol)
+        if not 0 < rank_rtol < 1:
+            raise ValueError("rank_rtol must be between 0 and 1, exclusive")
+        root = ET.parse(Path(results_file)).getroot()
+        summary = HmsOptimization._parse_results(root)
+        points, resolution, matches = _normalized_history(root, summary, history)
+        n_points, n_variables = points.shape
+        start = points[: n_variables + 1]
+        start_rank, start_ratio = _affine_rank(start, rank_rtol, resolution[:len(start)])
+        rank, ratio = _affine_rank(points, rank_rtol, resolution)
+        tolerance = np.maximum(_SPAN_TOL, resolution)
+        outside = (points < -tolerance) | (points > 1 + tolerance)
+        area = None
+        if n_variables == 2:
+            area = float(abs(np.linalg.det(start[1:] - start[0])) / 2)
+        return {
+            "n_variables": n_variables,
+            "n_points": n_points,
+            "retained_matches": matches,
+            "normalized_spans": np.ptp(points, axis=0).tolist(),
+            "n_outside_bounds": int(outside.any(axis=1).sum()),
+            "rank_rtol": rank_rtol,
+            "rank": rank,
+            "rank_deficient": rank < n_variables,
+            "eligible_for_replay": (
+                summary["converged"] and rank == n_variables
+                and summary["best_retained"] is not None
+                and all(v["in_bounds"] is True for v in summary["variables"])
+            ),
+            "singular_value_ratio": ratio,
+            "start_rank": start_rank,
+            "start_rank_deficient": start_rank < n_variables,
+            "start_singular_value_ratio": start_ratio,
+            "start_area": area,
+            "iterations": summary["iterations"],
+            "evaluations": summary["evaluations"],
+            "converged": summary["converged"],
+        }
