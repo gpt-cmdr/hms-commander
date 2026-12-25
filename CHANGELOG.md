@@ -19,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A river with fewer than two points, or with a coordinate or height that is missing, not a number or not
   finite, stays in the rivers GeoJSON with its properties, but with a null geometry, a null length and the
   reason. Before, such a river stopped the export, was written as an invalid line of length 0, or put `NaN`
-  into the file, which other programs then could not read at all. An existing rivers file is now replaced
-  only when the new one is complete.
+  into the file, which other programs then could not read at all. As before, the export writes straight
+  into its target, so a disk that fills up meanwhile leaves an incomplete file.
 
 ### Fixed
 
@@ -29,9 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values: the length on the map in the model's own feet, without a correction for the scale of the map
   projection. In every other CRS the property is now the length on the ground in feet of 0.3048 m.
   In a CRS in meters, such as UTM, it was in meters: 3.28 times too small. In longitude/latitude it was in
-  degrees, and 0 for rivers shorter than 0.005° (about 1,800 ft from north to south). Export these files
-  again; multiplying the old lengths gives lengths on the map, not on the ground. HEC-HMS files are not
-  affected.
+  degrees, and 0 for rivers shorter than 0.005° (about 1,800 ft from north to south). Export the files of
+  such models again, with `crs_epsg` set to the CRS that the model is in; the export does not convert
+  coordinates. Multiplying the old lengths gives lengths on the map, not on the ground. A null length is
+  missing, not 0: `length_2d_ft_note` states why. HEC-HMS models and results are not affected.
 - The geospatial guide and the `.geo` file page called a method that does not exist
   (`HmsGeo.export_all_geojson`; it is `extract_all_gis`), named two Texas State Plane zones wrongly, and
   passed `crs_epsg="EPSG:4326"` to convert an export for web maps. `crs_epsg` only states the CRS the model

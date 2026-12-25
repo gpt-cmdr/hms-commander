@@ -9,7 +9,6 @@ All methods in this class are static and designed to be used without instantiati
 
 import json
 import math
-import os
 from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Tuple, Any, Optional, Union
@@ -808,8 +807,7 @@ class HmsGeo:
           reason, and a warning is logged.
 
         The geometry is null too if the points are not a line that GeoJSON can hold: fewer than two
-        points, or a coordinate or height that is missing or not a finite number. An existing file
-        is replaced only when the new one is complete.
+        points, or a coordinate or height that is missing or not a finite number.
 
         Args:
             rivers: List of river features from parse_map_file
@@ -851,15 +849,10 @@ class HmsGeo:
 
         geojson = HmsGeo._create_geojson_structure(features, crs_epsg)
 
-        # NaN and Infinity are not JSON. The file of an earlier run survives a failure.
+        # NaN and Infinity are not JSON. Encode before the file is opened, which empties it.
         text = json.dumps(geojson, indent=2, allow_nan=False)
-        unfinished = output_path.with_name(f"{output_path.name}.{os.getpid()}.tmp")
-        try:
-            with open(unfinished, 'w') as f:
-                f.write(text)
-            os.replace(unfinished, output_path)
-        finally:
-            unfinished.unlink(missing_ok=True)
+        with open(output_path, 'w') as f:
+            f.write(text)
 
         logger.info(f"Created rivers GeoJSON with {len(features)} features at: {output_path}")
 

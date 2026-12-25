@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sys
 from pathlib import Path
@@ -286,7 +287,7 @@ def test_nan_in_a_map_file_spoils_one_river_only(tmp_path):
     assert (second["geometry"], second["properties"]["length_2d_ft"]) == (None, None)
 
 
-def test_a_failure_keeps_the_file_of_an_earlier_run(tmp_path, monkeypatch):
+def test_data_that_json_cannot_hold_leave_the_file_of_an_earlier_run(tmp_path):
     path = tmp_path / "rivers.geojson"
     line = river((-93, 42), (-93, 42.003))
     write(path, "EPSG:4326", line)
@@ -295,16 +296,26 @@ def test_a_failure_keeps_the_file_of_an_earlier_run(tmp_path, monkeypatch):
     unknown_type = {**line, "segment_type": {"open"}}  # JSON has no sets
     with pytest.raises(TypeError, match="set"):
         HmsGeo.create_geojson_rivers([line, unknown_type], path, "EPSG:4326")
-
-    def fail(*_):
-        raise OSError("no space left on device")
-
-    monkeypatch.setattr("os.replace", fail)
-    with pytest.raises(OSError, match="no space left"):
-        HmsGeo.create_geojson_rivers([line, line], path, "EPSG:4326")
-
     assert path.read_bytes() == before
-    assert [file.name for file in tmp_path.iterdir()] == ["rivers.geojson"]
+
+
+def test_the_export_touches_no_other_file(tmp_path):
+    """Not even one whose name begins with the name of the file that it writes."""
+    other = tmp_path / f"rivers.geojson.{os.getpid()}.tmp"
+    other.write_bytes(b"not ours")
+    path = tmp_path / "rivers.geojson"
+    assert length_ft(write(path, "EPSG:2285", neighbor("EPSG:2285")[0])[0]) == 500.0
+    assert other.read_bytes() == b"not ours"
+    assert {file.name for file in tmp_path.iterdir()} == {path.name, other.name}
+
+
+def test_the_export_takes_every_name_that_the_file_system_takes(tmp_path):
+    path = tmp_path / ("r" * 240 + ".geojson")
+    try:
+        path.touch()
+    except OSError:
+        pytest.skip("this file system takes no name of 248 characters here")
+    assert length_ft(write(path, "EPSG:2285", neighbor("EPSG:2285")[0])[0]) == 500.0
 
 
 @pytest.mark.parametrize(
