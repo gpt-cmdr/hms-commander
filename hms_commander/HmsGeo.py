@@ -8,6 +8,8 @@ All methods in this class are static and designed to be used without instantiati
 """
 
 import json
+import math
+import os
 from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Tuple, Any, Optional, Union
@@ -798,11 +800,16 @@ class HmsGeo:
         The property ``length_2d_ft`` is the length of each river in feet:
 
         - In a CRS in feet, such as State Plane feet, it is the length on the map in that
-          CRS's own feet. It is not corrected for the scale of the map projection.
+          CRS's own feet. It is not corrected for the scale of the map projection, so it is not
+          the length on the ground.
         - In any other CRS it is the length on the ground (WGS 84 ellipsoid) in feet of 0.3048 m.
-          This needs pyproj.
+          This needs pyproj. The coordinates are not checked against the area of use of the CRS.
         - It is null if the length cannot be determined. ``length_2d_ft_note`` then states the
           reason, and a warning is logged.
+
+        The geometry is null too if the points are not a line that GeoJSON can hold: fewer than two
+        points, or a coordinate or height that is missing or not a finite number. An existing file
+        is replaced only when the new one is complete.
 
         Args:
             rivers: List of river features from parse_map_file
@@ -823,7 +830,7 @@ class HmsGeo:
 
             feature = {
                 "type": "Feature",
-                "geometry": {
+                "geometry": None if HmsGeo._why_not_a_line(coords) else {
                     "type": "LineString",
                     "coordinates": coords
                 },
@@ -844,8 +851,15 @@ class HmsGeo:
 
         geojson = HmsGeo._create_geojson_structure(features, crs_epsg)
 
-        with open(output_path, 'w') as f:
-            json.dump(geojson, f, indent=2)
+        # NaN and Infinity are not JSON. The file of an earlier run survives a failure.
+        text = json.dumps(geojson, indent=2, allow_nan=False)
+        unfinished = output_path.with_name(f"{output_path.name}.{os.getpid()}.tmp")
+        try:
+            with open(unfinished, 'w') as f:
+                f.write(text)
+            os.replace(unfinished, output_path)
+        finally:
+            unfinished.unlink(missing_ok=True)
 
         logger.info(f"Created rivers GeoJSON with {len(features)} features at: {output_path}")
 
@@ -874,6 +888,31 @@ class HmsGeo:
         }
 
     @staticmethod
+    def _why_not_a_line(coords: List[List[float]]) -> Optional[str]:
+        """
+        Return why GeoJSON cannot hold these points as a line, or None if it can.
+
+        Args:
+            coords: Points of the line. All their coordinates count, also a height.
+        """
+        if len(coords) < 2:
+            return "not a line: fewer than two points"
+        for point in coords:
+            if not isinstance(point, (list, tuple)) or len(point) < 2:
+                return "not a line: a point is not a list of x and y"
+            for value in point:
+                if not isinstance(value, (int, float)) or isinstance(value, bool):
+                    kind = type(value).__name__
+                    return f"not a line: a coordinate is of type {kind}, not int or float"
+                try:
+                    finite = math.isfinite(value)
+                except OverflowError:  # an integer too large for a float
+                    finite = False
+                if not finite:
+                    return "not a line: a coordinate is not a finite number"
+        return None
+
+    @staticmethod
     def _river_lengths_ft(lines: List[List[List[float]]],
                           crs_epsg: str) -> List[Tuple[Optional[float], Optional[str]]]:
         """
@@ -899,6 +938,8 @@ class HmsGeo:
             unit = crs.axis_info[0].unit_conversion_factor if crs.axis_info else None
             if (crs.is_projected or crs.is_engineering) and unit and round(unit, 4) == 0.3048:
                 pass  # US survey, international or another foot: the length on the map
+            elif crs.is_geographic and crs.axis_info[0].unit_name == "radian":
+                problem = f"{crs_epsg} is in radians, which pyproj reads as degrees"
             elif crs.is_projected or crs.is_geographic:
                 to_lonlat = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
                 geod = Geod(ellps="WGS84")
@@ -911,27 +952,35 @@ class HmsGeo:
             problem = f"pyproj does not know the CRS {crs_epsg}"
 
         def measure(coords):
-            if len(coords) < 2:
-                return 0.0, None
-            if problem:
-                return None, problem
-            xy = np.array([point[:2] for point in coords], dtype=float)
-            if not np.isfinite(xy).all():
-                return None, "a coordinate is not a finite number"
+            reason = HmsGeo._why_not_a_line(coords) or problem
+            if reason:
+                return None, reason
             if to_lonlat is None:
-                return HmsGeo._calculate_2d_length(coords), None
+                try:
+                    length = HmsGeo._calculate_2d_length(coords)
+                except OverflowError:
+                    length = math.inf
+                return (length, None) if length < math.inf else (None, "the line is too long")
 
             # Vertices alternate with the middle of each segment on the map
+            xy = np.array([point[:2] for point in coords], dtype=float)
             path = np.empty((2 * len(xy) - 1, 2))
             path[::2] = xy
             path[1::2] = (xy[:-1] + xy[1:]) / 2.0
             lon, lat = to_lonlat.transform(path[:, 0], path[:, 1])
             on_earth = np.isfinite(lon) & (np.abs(lon) <= 360.0) & (np.abs(lat) <= 90.0)
             if not on_earth.all():
-                return None, f"the coordinates are outside the area of {crs_epsg}"
+                return None, (f"a point in {crs_epsg} cannot be transformed to a finite position "
+                              "on the earth")
+            if crs.is_geographic:
+                # A jump, as from 179.9 to -179.9, leaves open which way the river runs. A line in
+                # a projected CRS is straight on the map, also where its longitudes pass 180.
+                jumps = np.degrees(np.abs(np.diff(xy[:, 0])) * unit)
+                if (jumps > 180.0 + 1e-9).any():
+                    return None, "the longitude jumps by more than 180 degrees between two points"
             length_m = geod.line_length(lon, lat)
             if length_m > 1.01 * geod.line_length(lon[::2], lat[::2]) + 1.0:
-                return None, "a segment spans too much of the globe; it may cross 180 degrees"
+                return None, "a segment spans too much of the globe"
             return round(length_m / 0.3048, 2), None
 
         return [measure(coords) for coords in lines]

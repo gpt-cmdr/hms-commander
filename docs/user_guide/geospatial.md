@@ -106,7 +106,7 @@ Exported GeoJSON files are compatible with:
 
 Rivers have their length in feet in `length_2d_ft`: the map length if the model's CRS is in feet,
 and the length on the ground otherwise. It is null, with the reason in `length_2d_ft_note`, if the
-length cannot be determined.
+length cannot be determined. A river whose points do not form a valid line has a null geometry too.
 
 ## Key Operations
 
