@@ -488,7 +488,9 @@ End:
             for key, expected in (("standard_name", kind), ("axis", letter)):
                 if str(attrs.get(key, expected)).strip().lower() != expected.lower():
                     refuse(f"the {key} of {axis!r} is {attrs[key]!r}")
-            axes.append(rain[axis].values)
+            centers = rain[axis].values
+            # Differences of unsigned integers would wrap around
+            axes.append(centers.astype(float) if centers.dtype.kind in "iu" else centers)
         return axes
 
     @staticmethod

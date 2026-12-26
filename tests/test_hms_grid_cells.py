@@ -462,6 +462,23 @@ def test_only_the_rainfall_variable_counts(tmp_path):
     assert cells == pytest.approx(expected("AORC"), abs=1e-4)
 
 
+def test_descending_unsigned_longitudes_do_not_wrap(tmp_path):
+    xr = pytest.importorskip("xarray")
+    lon = np.arange(359, -1, -1, dtype="uint16")
+    names = {"column": "longitude", "row": "latitude"}
+    axes = {"column": lon, "row": np.array([1, 0], dtype="uint8")}
+    dataset = xr.Dataset({"rain": (("row", "column"), np.zeros((2, 360)))}, axes)
+    for axis, name in names.items():
+        dataset[axis].attrs = {"standard_name": name, "units": "degrees"}
+    dataset.to_netcdf(tmp_path / "rain.nc")
+    out = tmp_path / "cells"
+    polygon = box(-95.4, 0.6, -94.6, 0.9)
+    HmsGrid.map_aorc_to_subbasins(polygon, tmp_path / "rain.nc", out, "A")
+    lines = [line.split() for line in out.read_text().splitlines() if "GRIDCELL" in line]
+    assert [(int(x) - 600, int(y) - 300) for _, x, y, *_ in lines] == [(94, 0)]
+    assert float(lines[0][4]) == pytest.approx(ground_km2(0.8, 0.6, 0.9), abs=1e-4)
+
+
 def assert_refused(tmp_path, dataset, message):
     (tmp_path / "cells").write_text("old")
     with pytest.raises(ValueError, match=message):
