@@ -74,7 +74,7 @@ aorc_nc = HmsAorc.download(
     output_path="precip/aorc_may2020.nc"
 )
 
-# 3. Convert to DSS grid
+# 3. Convert to DSS grid. Give a new file name: an existing file keeps its old grids.
 aorc_dss = HmsAorc.convert_to_dss_grid(
     netcdf_file=aorc_nc,
     output_dss_file="precip/aorc_may2020.dss",
@@ -90,13 +90,16 @@ HmsGrid.create_grid_definition(
     output_file="grids/aorc.grid"
 )
 
-# 5. Map AORC grid to each HUC12
+# 5. Map AORC grid to each HUC12, with the cell numbers of its DSS grid
+from hms_commander import HmsDss
+dss_grid = HmsDss.read_grid(aorc_dss, HmsDss.get_catalog(aorc_dss)[0])
 for idx, watershed in watersheds.iterrows():
     HmsGrid.map_aorc_to_subbasins(
         basin_geometry=watershed['geometry'],
         aorc_grid=aorc_nc,
         output_hrapcells=f"regions/huc12_{watershed['huc12']}",
-        subbasin_name=watershed['name']
+        subbasin_name=watershed['name'],
+        grid_origin=dss_grid["lower_left_cell"]
     )
 
 # 6. Configure the HMS met model to reference the grid definition.
