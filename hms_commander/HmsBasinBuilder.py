@@ -32,8 +32,11 @@ from ._project_registry import (
     rewrite_project_block,
 )
 from ._spatial import (
+    attach_crs,
+    is_located,
     load_vector,
     polygonize_zone_raster,
+    reproject,
     resolve_crs,
     single_geometry,
     write_json,
@@ -253,12 +256,14 @@ class HmsBasinBuilder:
 
     @staticmethod
     def _resolve_best_crs(primary_crs: Any, source_paths: Mapping[str, Path]):
-        """Choose the most useful projected CRS from available source metadata."""
+        """Return the CRS of the watershed grid, or the best of the other files if it is only local."""
         deps = HmsBasinBuilder._check_dependencies()
         gpd = deps["gpd"]
 
         candidates = []
         primary_resolved = resolve_crs(primary_crs)
+        if is_located(primary_resolved):
+            return primary_resolved
         if primary_resolved is not None:
             candidates.append(primary_resolved)
 
@@ -357,6 +362,7 @@ class HmsBasinBuilder:
         source_paths: Mapping[str, Path],
         verification_crs,
         outlet_mode: str,
+        site=None,
     ) -> Dict[str, Any]:
         """Resolve the sink point for the assembled HMS handoff package."""
         deps = HmsBasinBuilder._check_dependencies()
@@ -423,7 +429,7 @@ class HmsBasinBuilder:
             outlet_gdf = load_vector(outlet_path, fallback_crs=verification_crs)
             outlet_source = "original_outlet"
 
-        outlet_projected = outlet_gdf.to_crs(verification_crs)
+        outlet_projected = reproject(outlet_gdf, verification_crs, site)
         outlet_point = outlet_projected.geometry.iloc[0]
         return {
             "name": "Sink_001",
@@ -517,11 +523,9 @@ class HmsBasinBuilder:
             )
 
         unit_to_meters = crs_info["linear_unit_to_meters"]
-        net_gdf = load_vector(
-            source_paths["net_path"],
-            fallback_crs=verification_crs,
-        ).to_crs(verification_crs)
-        net_gdf = net_gdf.copy()
+        zones_gdf = attach_crs(zones_gdf, verification_crs, source_paths["watershed_path"])
+        net_gdf = load_vector(source_paths["net_path"], fallback_crs=verification_crs)
+        net_gdf = reproject(net_gdf, verification_crs, zones_gdf, follow_edges=False).copy()
         net_gdf["LINKNO"] = net_gdf["LINKNO"].astype(int)
         net_gdf["WSNO"] = net_gdf["WSNO"].astype(int)
         net_gdf = net_gdf.sort_values("LINKNO").reset_index(drop=True)
@@ -532,6 +536,7 @@ class HmsBasinBuilder:
             source_paths=source_paths,
             verification_crs=verification_crs,
             outlet_mode=outlet_mode,
+            site=zones_gdf,
         )
 
         zone_by_wsno = {int(row.wsno): row.geometry for row in zones_gdf.itertuples(index=False)}
@@ -805,13 +810,35 @@ class HmsBasinBuilder:
         spec: Mapping[str, Any],
         output_dir: Union[str, Path],
     ) -> Dict[str, Path]:
-        """Write the durable TauDEM-to-HMS handoff package for a spec."""
-        output_dir = Path(output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
+        """Write the durable TauDEM-to-HMS handoff package for a spec.
 
-        crs_value = spec["crs"].get("native") or spec["crs"].get("epsg")
-        if not crs_value:
-            raise ValueError("Spec is missing CRS metadata")
+        The GeoJSON layers are in WGS 84 longitude/latitude. The spec and the CSV files keep the
+        coordinates of the watershed grid.
+
+        Raises:
+            ValueError: If the CRS is missing or cannot be converted, if a shape crosses the date line, or
+                if ``area_sqmi`` or ``area_sqkm`` is there and not finite and positive. No file is written then.
+        """
+        import shapely
+
+        np = HmsBasinBuilder._check_dependencies()["np"]
+        output_dir = Path(output_dir)
+        crs = HmsBasinBuilder._resolve_spec_crs(spec)
+        HmsBasinBuilder._check_areas(spec)
+        site = HmsBasinBuilder._spec_frame(spec, crs)
+
+        def wgs84_layer(records):
+            layer = reproject(HmsBasinBuilder._records_to_gdf(records, crs), "EPSG:4326", site, follow_edges=False)
+            corners, part = shapely.get_coordinates(shapely.get_parts(layer.geometry.to_numpy()), return_index=True)
+            if ((np.abs(np.diff(corners[:, 0])) > 180) & (np.diff(part) == 0)).any():
+                raise ValueError("A shape crosses the date line, so its corners in WGS 84 would enclose the wrong area")
+            return layer
+
+        subbasins_gdf = wgs84_layer(spec["subbasins"])
+        reaches_gdf = wgs84_layer(spec["reaches"])
+        junctions_gdf = wgs84_layer(spec["junctions"])
+        sink_gdf = wgs84_layer([spec["sink"]])
+        output_dir.mkdir(parents=True, exist_ok=True)
 
         paths = {
             "spec": output_dir / "taudem_hms_spec.json",
@@ -826,11 +853,6 @@ class HmsBasinBuilder:
 
         artifacts: Dict[str, Dict[str, Any]] = {}
         artifacts["spec"] = HmsBasinBuilder._write_json(paths["spec"], spec)
-
-        subbasins_gdf = HmsBasinBuilder._records_to_gdf(spec["subbasins"], crs_value)
-        reaches_gdf = HmsBasinBuilder._records_to_gdf(spec["reaches"], crs_value)
-        junctions_gdf = HmsBasinBuilder._records_to_gdf(spec["junctions"], crs_value)
-        sink_gdf = HmsBasinBuilder._records_to_gdf([spec["sink"]], crs_value)
 
         artifacts["subbasins_geojson"] = HmsBasinBuilder._write_vector(paths["subbasins_geojson"], subbasins_gdf)
         artifacts["reaches_geojson"] = HmsBasinBuilder._write_vector(paths["reaches_geojson"], reaches_gdf)
@@ -967,12 +989,24 @@ class HmsBasinBuilder:
         """Resolve a pyproj CRS object from a TauDEM HMS spec."""
         deps = HmsBasinBuilder._check_dependencies()
         CRS = deps["CRS"]
+        from pyproj.exceptions import CRSError
 
         crs_section = spec.get("crs", {})
         crs_value = crs_section.get("native") or crs_section.get("epsg")
         if not crs_value:
             raise ValueError("Spec is missing CRS metadata")
-        return CRS.from_user_input(crs_value)
+        try:
+            return CRS.from_user_input(crs_value)
+        except CRSError as exc:
+            raise ValueError(f"Spec has a CRS that cannot be read: {crs_value}") from exc
+
+    @staticmethod
+    def _check_areas(spec: Mapping[str, Any]) -> None:
+        """Refuse subbasin areas for the basin file that are not finite and positive."""
+        for record in spec["subbasins"]:
+            for key in ("area_sqmi", "area_sqkm"):
+                if key in record and not 0 < HmsBasinBuilder._as_float(record[key], 0.0) < math.inf:
+                    raise ValueError(f"{key} of {record.get('name')} must be finite and positive, not {record[key]!r}")
 
     @staticmethod
     def _point_to_latlon(x: float, y: float, crs) -> Dict[str, float]:
@@ -981,19 +1015,23 @@ class HmsBasinBuilder:
         gpd = deps["gpd"]
         Point = deps["Point"]
 
-        point_series = gpd.GeoSeries([Point(float(x), float(y))], crs=crs).to_crs("EPSG:4326")
-        point = point_series.iloc[0]
+        point_frame = gpd.GeoDataFrame(geometry=[Point(float(x), float(y))], crs=crs)
+        point = reproject(point_frame, "EPSG:4326").geometry.iloc[0]
         return {"latitude": float(point.y), "longitude": float(point.x)}
 
     @staticmethod
-    def _spec_bounds(spec: Mapping[str, Any], crs_value: str) -> Dict[str, float]:
-        """Compute combined geometry bounds for a TauDEM HMS spec."""
+    def _spec_frame(spec: Mapping[str, Any], crs_value: str):
+        """Collect all shapes of a TauDEM HMS spec. One datum operation has to fit them all."""
         all_records: List[Mapping[str, Any]] = []
         for key in ("subbasins", "reaches", "junctions"):
             all_records.extend(spec.get(key, []))
         all_records.append(spec["sink"])
-        gdf = HmsBasinBuilder._records_to_gdf(all_records, crs_value)
-        west, south, east, north = gdf.total_bounds
+        return HmsBasinBuilder._records_to_gdf(all_records, crs_value)
+
+    @staticmethod
+    def _spec_bounds(spec: Mapping[str, Any], crs_value: str) -> Dict[str, float]:
+        """Compute combined geometry bounds for a TauDEM HMS spec."""
+        west, south, east, north = HmsBasinBuilder._spec_frame(spec, crs_value).total_bounds
         return {
             "west": float(west),
             "south": float(south),
@@ -1495,21 +1533,43 @@ class HmsBasinBuilder:
         ``dt / 0.29``.  When omitted, ``Muskingum Steps`` is
         ``MUSKINGUM_DEFAULT_STEPS`` (5), as before.
         """
+        basin_path = Path(basin_path)
+        content = HmsBasinBuilder._basin_text(
+            spec,
+            basin_path.with_suffix(".sqlite").name,
+            basin_name,
+            hms_version_profile,
+            terminal_node_mode,
+            time_interval_minutes,
+        )
+        return HmsBasinBuilder._write_text(basin_path, content)
+
+    @staticmethod
+    def _basin_text(
+        spec: Mapping[str, Any],
+        sqlite_name: str,
+        basin_name: str,
+        hms_version_profile: str,
+        terminal_node_mode: str,
+        time_interval_minutes: Optional[float],
+    ) -> str:
+        """Prepare the text of a basin file without writing anything."""
         HmsBasinBuilder._validate_supported_hms_profile(hms_version_profile)
         terminal_mode = HmsBasinBuilder._validate_terminal_node_mode(terminal_node_mode)
+        HmsBasinBuilder._check_areas(spec)
 
         deps = HmsBasinBuilder._check_dependencies()
         shape = deps["shape"]
 
-        basin_path = Path(basin_path)
-        basin_path.parent.mkdir(parents=True, exist_ok=True)
-
         crs = HmsBasinBuilder._resolve_spec_crs(spec)
+        centroids = [deps["Point"](float(item["centroid_x"]), float(item["centroid_y"])) for item in spec["subbasins"]]
+        centroids = reproject(
+            deps["gpd"].GeoDataFrame(geometry=centroids, crs=crs), "EPSG:4326", HmsBasinBuilder._spec_frame(spec, crs)
+        ).geometry
         crs_value = spec["crs"].get("native") or spec["crs"].get("epsg") or str(crs)
         crs_wkt = crs.to_wkt()
         timestamp = HmsBasinBuilder._local_hms_timestamp()
         bounds = HmsBasinBuilder._spec_bounds(spec, crs_value)
-        sqlite_name = basin_path.with_suffix(".sqlite").name
         unit_system = HmsBasinBuilder._normalize_unit_system(spec.get("unit_system", "English"))
         if time_interval_minutes is not None:
             time_interval_minutes = float(time_interval_minutes)
@@ -1535,8 +1595,7 @@ class HmsBasinBuilder:
             "",
         ]
 
-        for record in spec["subbasins"]:
-            latlon = HmsBasinBuilder._point_to_latlon(record["centroid_x"], record["centroid_y"], crs)
+        for record, centroid in zip(spec["subbasins"], centroids):
             area_value = record["area_sqmi"] if unit_system == "English" else record["area_sqkm"]
             lag_minutes = max(5.0, round(max(record.get("area_sqmi", 0.1), 0.1) * 30.0, 3))
             if (
@@ -1547,8 +1606,8 @@ class HmsBasinBuilder:
             fields = [
                 ("Last Modified Date", timestamp["date"]),
                 ("Last Modified Time", timestamp["time"]),
-                ("Latitude Degrees", f"{latlon['latitude']:.12f}"),
-                ("Longitude Degrees", f"{latlon['longitude']:.12f}"),
+                ("Latitude Degrees", f"{centroid.y:.12f}"),
+                ("Longitude Degrees", f"{centroid.x:.12f}"),
                 ("Canvas X", record["canvas_x"]),
                 ("Canvas Y", record["canvas_y"]),
                 ("Area", round(area_value, 6)),
@@ -1688,7 +1747,7 @@ class HmsBasinBuilder:
             ]
         )
 
-        return HmsBasinBuilder._write_text(basin_path, "\n".join(lines))
+        return "\n".join(lines)
 
     @staticmethod
     @log_call
@@ -1699,24 +1758,43 @@ class HmsBasinBuilder:
         terminal_node_mode: str = "sink",
     ) -> Path:
         """Write a TauDEM HMS geometry package using the HMS SQLite layer contract."""
+        layers = HmsBasinBuilder._sqlite_layers(spec, include_empty_compat_layers, terminal_node_mode)
+        return HmsBasinBuilder._write_sqlite_layers(Path(sqlite_path), layers)
+
+    @staticmethod
+    def _write_sqlite_layers(sqlite_path: Path, layers: Sequence[tuple[str, Any]]) -> Path:
+        """Write prepared layers in place of an earlier geometry file."""
+        sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        if sqlite_path.exists():
+            sqlite_path.unlink()
+        for layer_name, layer_gdf in layers:
+            layer_gdf.to_file(sqlite_path, driver="SQLite", layer=layer_name)
+
+        HmsBasinBuilder._normalize_project_block_geometry_columns(sqlite_path)
+        return sqlite_path
+
+    @staticmethod
+    def _sqlite_layers(
+        spec: Mapping[str, Any],
+        include_empty_compat_layers: bool,
+        terminal_node_mode: str,
+    ) -> List[tuple[str, Any]]:
+        """Prepare the layers of a geometry file without writing anything."""
         deps = HmsBasinBuilder._check_dependencies()
         gpd = deps["gpd"]
         Point = deps["Point"]
         terminal_mode = HmsBasinBuilder._validate_terminal_node_mode(terminal_node_mode)
-
-        sqlite_path = Path(sqlite_path)
-        sqlite_path.parent.mkdir(parents=True, exist_ok=True)
-        if sqlite_path.exists():
-            sqlite_path.unlink()
+        HmsBasinBuilder._check_areas(spec)
 
         crs = HmsBasinBuilder._resolve_spec_crs(spec)
         crs_value = spec["crs"].get("native") or spec["crs"].get("epsg") or str(crs)
 
         subbasins_2d = HmsBasinBuilder._records_to_gdf(spec["subbasins"], crs_value).copy()
-        subbasin_centroids = gpd.GeoSeries(
-            [geometry.centroid for geometry in subbasins_2d.geometry],
-            crs=crs,
-        ).to_crs("EPSG:4326")
+        subbasin_centroids = reproject(
+            gpd.GeoDataFrame(geometry=[geometry.centroid for geometry in subbasins_2d.geometry], crs=crs),
+            "EPSG:4326",
+            HmsBasinBuilder._spec_frame(spec, crs),
+        ).geometry
         subbasins_2d["latitude"] = subbasin_centroids.y.astype(float)
         subbasins_2d["longitude"] = subbasin_centroids.x.astype(float)
         subbasins_2d = subbasins_2d[
@@ -1777,11 +1855,7 @@ class HmsBasinBuilder:
                 ]
             )
 
-        for layer_name, layer_gdf in layers:
-            layer_gdf.to_file(sqlite_path, driver="SQLite", layer=layer_name)
-
-        HmsBasinBuilder._normalize_project_block_geometry_columns(sqlite_path)
-        return sqlite_path
+        return layers
 
     @staticmethod
     @log_call
@@ -1824,6 +1898,13 @@ class HmsBasinBuilder:
         if output_dir.exists():
             raise FileExistsError(f"Output project directory already exists: {output_dir}")
 
+        # Prepare both files first. A spec that they cannot be made from leaves no folder behind.
+        basin_stem = HmsBasinBuilder._sanitize_file_stem(basin_name)
+        basin_text = HmsBasinBuilder._basin_text(
+            spec, f"{basin_stem}.sqlite", basin_name, hms_version_profile, terminal_node_mode, time_interval_minutes
+        )
+        sqlite_layers = HmsBasinBuilder._sqlite_layers(spec, True, terminal_node_mode)
+
         shutil.copytree(template_project_dir, output_dir)
         project = HmsPrj().initialize(output_dir)
         if project.project_file is None:
@@ -1833,7 +1914,6 @@ class HmsBasinBuilder:
         if project.control_df.empty:
             raise ValueError(f"Template project has no control specifications: {template_project_dir}")
 
-        basin_stem = HmsBasinBuilder._sanitize_file_stem(basin_name)
         met_stem = HmsBasinBuilder._sanitize_file_stem(met_name)
         control_stem = HmsBasinBuilder._sanitize_file_stem(control_name)
         run_stem = HmsBasinBuilder._sanitize_file_stem(run_name)
@@ -1843,20 +1923,8 @@ class HmsBasinBuilder:
         control_path = output_dir / f"{control_stem}.control"
         run_path = project.project_file.with_suffix(".run")
 
-        HmsBasinBuilder.write_basin_scaffold(
-            spec=spec,
-            basin_path=basin_path,
-            basin_name=basin_name,
-            hms_version_profile=hms_version_profile,
-            terminal_node_mode=terminal_node_mode,
-            time_interval_minutes=time_interval_minutes,
-        )
-        HmsBasinBuilder.write_sqlite_geometry(
-            spec=spec,
-            sqlite_path=sqlite_path,
-            include_empty_compat_layers=True,
-            terminal_node_mode=terminal_node_mode,
-        )
+        HmsBasinBuilder._write_text(basin_path, basin_text)
+        HmsBasinBuilder._write_sqlite_layers(sqlite_path, sqlite_layers)
 
         template_met_path = Path(project.met_df.iloc[0]["full_path"])
         template_control_path = Path(project.control_df.iloc[0]["full_path"])

@@ -9,10 +9,18 @@ import numpy as np
 import pytest
 import geopandas as gpd
 import rasterio
+from pyproj import Geod, Transformer
 from rasterio.transform import from_origin
 from shapely.geometry import LineString, Point, box
 
 from hms_commander import HmsTerrain, HmsWatershedVerification
+
+
+def _ground_length(*points):
+    """Return the geodesic length of a line in EPSG:5070. Near (0, 0), this map is 2 % off."""
+    to_lonlat = Transformer.from_crs("EPSG:5070", "EPSG:4326", always_xy=True)
+    length = Geod(ellps="WGS84").line_length(*to_lonlat.transform(*zip(*points)))
+    return pytest.approx(length, abs=0.001)
 
 
 @pytest.mark.requires_gis
@@ -78,11 +86,11 @@ def test_verify_taudem_run_writes_expected_metrics_with_crs_fallback(tmp_path):
     assert artifact["metrics"]["polygon_overlap"]["intersection_over_union"] == 0.64
     assert artifact["metrics"]["polygon_overlap"]["reference_coverage_ratio"] == 0.64
     assert artifact["metrics"]["polygon_overlap"]["taudem_coverage_ratio"] == 1.0
-    assert artifact["metrics"]["outlet"]["snap_distance_m"] == 22.361
+    assert artifact["metrics"]["outlet"]["snap_distance_m"] == _ground_length((90, 90), (80, 70))
     assert artifact["metrics"]["outlet"]["original_outlet"]["inside_reference_boundary"] is True
     assert artifact["metrics"]["outlet"]["snapped_outlet"]["inside_taudem_boundary"] is True
     assert artifact["metrics"]["stream_network"]["feature_count"] == 2
-    assert artifact["metrics"]["stream_network"]["total_length_m"] == 120.0
+    assert artifact["metrics"]["stream_network"]["total_length_m"] == _ground_length((20, 20), (20, 80), (80, 80))
     assert artifact["metrics"]["stream_network"]["max_stream_order"] == 2
     assert artifact["metrics"]["stream_network"]["stream_order_counts"] == {"1": 1, "2": 1}
 
@@ -300,15 +308,17 @@ def test_audit_crs_alignment_reports_declared_and_resolved_crs(tmp_path):
     assert artifact["comparisons"]["original_outlet_vs_reference_boundary"] == {
         "inside_reference_boundary_verification_crs": False,
         "inside_reference_boundary_wgs84": False,
-        "distance_to_reference_boundary_m": 20.0,
+        "distance_to_reference_boundary_m": _ground_length((120, 50), (100, 50)),
     }
     assert artifact["comparisons"]["original_outlet_vs_dem_bounds"] == {
         "inside_dem_bounds_verification_crs": False,
         "inside_dem_bounds_wgs84": False,
-        "distance_to_dem_bounds_m": 20.0,
+        "distance_to_dem_bounds_m": _ground_length((120, 50), (100, 50)),
     }
     assert artifact["comparisons"]["original_vs_snapped_outlet"]["distance_m"] == 0.0
-    assert artifact["comparisons"]["original_outlet_vs_gauge_point"]["distance_m"] == 40.0
+    assert artifact["comparisons"]["original_outlet_vs_gauge_point"] == {
+        "distance_m": _ground_length((120, 50), (80, 50)),
+    }
 
 
 @pytest.mark.requires_gis
@@ -397,7 +407,7 @@ def test_create_crs_alignment_figure_writes_png_and_manifest(tmp_path):
     assert manifest["study_name"] == "Synthetic CRS context figure"
     assert manifest["site_id"] == "05555500"
     assert manifest["figure"]["path"] == str(figure_path)
-    assert manifest["summary"]["original_outlet_vs_gauge_point"]["distance_m"] == 40.0
+    assert manifest["summary"]["original_outlet_vs_gauge_point"]["distance_m"] == _ground_length((120, 50), (80, 50))
 
 
 @pytest.mark.requires_gis
@@ -458,7 +468,7 @@ def test_derive_taudem_boundary_outlet_selects_mainstem_crossing_nearest_seed(tm
     assert result["selection"]["selection_method"] == "nearest_seed_outlet"
     assert result["selection"]["selected_stream_order"] == 4
     assert result["selection"]["boundary_crossing_count"] == 2
-    assert result["selection"]["selected_outlet"]["distance_to_seed_m"] == 35.0
+    assert result["selection"]["selected_outlet"]["distance_to_seed_m"] == _ground_length((50, 10), (50, -25))
     assert round(float(point.x), 3) == 50.0
     assert round(float(point.y), 3) == 10.0
 
@@ -503,6 +513,6 @@ def test_derive_boundary_outlet_selects_mainstem_crossing_nearest_seed(tmp_path)
     assert result["selection"]["selection_method"] == "nearest_seed_outlet"
     assert result["selection"]["selected_stream_order"] == 4
     assert result["selection"]["boundary_crossing_count"] == 2
-    assert result["selection"]["selected_outlet"]["distance_to_seed_m"] == 25.0
+    assert result["selection"]["selected_outlet"]["distance_to_seed_m"] == _ground_length((50, 0), (50, -25))
     assert round(float(point.x), 3) == 50.0
     assert round(float(point.y), 3) == 0.0
