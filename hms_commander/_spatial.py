@@ -142,12 +142,17 @@ def _convert(gdf, target_crs, site):
 
     ``TransformerGroup`` leaves out the operations by way of WGS 84 that PROJ uses if a datum grid is missing,
     such as those from NAD27 to NAD83. If it has none for the site, convert to WGS 84 and then to the target.
+    Heights keep their vertical CRS on this way.
     """
 
     import numpy as np
     import shapely
     from pyproj import CRS, Transformer
+    from pyproj.crs import CompoundCRS
     from pyproj.transformer import TransformerGroup
+
+    if gdf.crs.geodetic_crs == target_crs.geodetic_crs:
+        return gdf.to_crs(target_crs)  # No change of datum
 
     with warnings.catch_warnings(action="ignore"):  # About grids that are not installed
         operations = TransformerGroup(gdf.crs, target_crs, always_xy=True).transformers
@@ -166,15 +171,22 @@ def _convert(gdf, target_crs, site):
         inside = (lon - area.west) % 360 <= ((area.east - area.west) % 360 or 360)
         return item.accuracy if (inside & (area.south <= lat) & (lat <= area.north)).all() else math.inf
 
-    operation = min(operations, key=rank, default=None)
-    if operation is None or rank(operation) == math.inf:
+    ranks = [rank(item) for item in operations]
+    best = min(ranks, default=math.inf)
+    if best == math.inf:
         wgs84 = CRS("EPSG:4326")
-        if wgs84 not in (gdf.crs, target_crs):
+        plane, *height = gdf.crs.sub_crs_list if gdf.crs.is_compound else [gdf.crs]
+        target_plane = target_crs.sub_crs_list[0] if target_crs.is_compound else target_crs
+        if wgs84 not in (plane, target_plane):
+            if height and target_crs.is_compound:
+                wgs84 = CompoundCRS("WGS 84 with heights", [wgs84, *height])
             return _convert(_convert(gdf, wgs84, site), target_crs, site)
         raise ValueError(
             f"No datum operation from {gdf.crs.name} to {target_crs.name} covers the whole area of the data. "
             "Convert the files to the datum of the second CRS first."
         )
+
+    operation = operations[ranks.index(best)]
 
     def move(corners):
         return np.column_stack(operation.transform(*corners.T))
