@@ -49,6 +49,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   into the file, which other programs then could not read at all. As before, the export writes straight
   into its target, so a disk that fills up meanwhile leaves an incomplete file. Two exports to the same file at the
   same time can also damage it, as before: run them one after the other.
+- **`HmsBasinBuilder.export_taudem_hms_spec` writes its GeoJSON layers in WGS 84 longitude/latitude.** They had the
+  coordinates of the watershed grid. `taudem_hms_spec.json` and the CSV files still have those. One datum operation of
+  PROJ moves all layers of a package. How accurate it is depends on the datum, the place and the datum grids that PROJ
+  has. Only corners are converted. The middle of a straight edge of 10 km from west to east in UTM is then about 1 m
+  off at 30° N, 2 m at 48° N and 14 m at 82° N.
+- Derived outlets are written in WGS 84 if the CRS of the boundary contains a datum shift (`TOWGS84`), and in GeoJSON
+  also if it has no EPSG code. Otherwise they keep the CRS of the boundary, as before.
+- **Verifications, CRS audits and their figures need `fallback_crs` if the watershed grid or boundary has no CRS, or
+  only a local one (`LOCAL_CS`), and the reference boundary has a real one.** Without it they raise `ValueError` and
+  leave an earlier report as it is. 0.7.0 read such a watershed in the CRS of the reference boundary. That was right
+  if it was in that CRS. If not, the boundaries normally did not overlap, and the area was right only by chance, if
+  the watershed was in meters. Pass the CRS of the watershed as `fallback_crs`, or save it in the file. This applies
+  to `verify_boundary`, `verify_taudem_run`, `audit_crs_alignment`, `create_crs_alignment_figure`,
+  `create_verification_figures` and `create_taudem_run_figures`.
+- In these methods, `fallback_crs` now also applies to the watershed. Before, it only applied to the reference
+  boundary. Check calls that pass it already. If it is the CRS of the watershed, it also applies to outlets, streams,
+  a DEM and a gauge without a CRS.
+- **Some other inputs that 0.7.0 used now raise `ValueError` too:**
+  - An x or y that is infinite or not a number, and longitudes or latitudes beyond 400. The usual case is GeoJSON in
+    UTM or State Plane without a `crs` member. GDAL reads it as longitude/latitude, also if you pass `fallback_crs`.
+    Some GeoPackages without a CRS are read in the same way. Save the file with its CRS. The check is coarse: a
+    handoff package with a latitude of 91° is still written.
+  - Outlets, streams, a DEM or a gauge without a CRS, or with only a local one, if the reference boundary and the
+    watershed are in different CRSs. The file could be in either of them. Save it with its CRS. If that is the CRS of
+    the watershed, you can also pass it as `fallback_crs`. CRSs that give the same coordinates, such as one UTM zone
+    in NAD83 and WGS 84, count as one here.
+  - A file with a local CRS in another unit than the CRS that would replace it, also in `HmsBasinBuilder`. If the
+    local CRS of a grid states no unit, GDAL reports meters. For data in feet, save the file with its real CRS.
+  - A watershed grid (`w.tif`) in degrees in `HmsBasinBuilder`, also beside an outlet in a projected CRS. Run TauDEM
+    again with a DEM in a projected CRS.
+  - A local CRS where positions on the earth are needed: in a handoff package, in GeoJSON output, and in
+    `HmsBasinBuilder` if `w.tif` has one, another file has a real CRS and none has an EPSG code. Save the file with
+    its real CRS. To derive an outlet, you can also pass it as `fallback_crs`.
+  - A position in a handoff package that cannot be converted to longitude/latitude, for example because x or y is
+    infinite or not a number.
+  - A line or an outline in a handoff package that crosses the date line. In longitude/latitude it would go around the
+    earth.
+  - Data that no single datum operation of PROJ covers, if PROJ would use different ones for their parts. An example
+    is NAD27 data from 35° to 53° N. Convert the files to NAD83 or WGS 84 first.
+  - An `area_sqmi` or `area_sqkm` of a subbasin that is not finite and positive, in `export_taudem_hms_spec`,
+    `write_basin_scaffold`, `write_sqlite_geometry` and `bootstrap_taudem_project`. These methods check these two
+    fields and the CRS before they create or replace a file or folder. The export does not check `area_m2`, and it
+    does not notice a missing field.
 
 ### Fixed
 
@@ -79,11 +122,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`HmsGeo.export_all_geojson`; it is `extract_all_gis`), named two Texas State Plane zones wrongly, and
   passed `crs_epsg="EPSG:4326"` to convert an export for web maps. `crs_epsg` only states the CRS the model
   is in. The `HmsGeo` docstrings said that it had a default; it is required.
+- **Areas, lengths and distances of `HmsWatershedVerification` were in map units, under names such as
+  `taudem_basin_area_m2` (0.3.0 to 0.7.0).** They now have the unit in their name. They are measured on the ellipsoid
+  of the CRS that the report names as `verification_crs`, without a datum shift. If that is only a local CRS, its unit
+  is converted to meters. This includes CRS audits, derived outlets (also through `HmsTerrain`) and distances in
+  figures. With a reference boundary in State Plane feet, areas were 10.76 times and lengths 3.28 times too large. In
+  Web Mercator at 30° N they were 1.34 and 1.16 times too large. In longitude/latitude they were in degrees. In UTM
+  and in State Plane meters, areas change by up to 0.2 % and lengths by up to 0.1 % inside the zone. In EPSG:5070,
+  lengths change by up to 1.4 % in the conterminous US. In tests, the new lengths were right to 0.1 % up to 500 km
+  from the first point of the data, and to 0.4 % up to 1,000 km.
+- **Boundaries in different CRSs did not match along long straight edges (0.3.0 to 0.7.0).** Only the corners were
+  converted. Two equal strips, 100 km long and 1 km wide, one in UTM and one in longitude/latitude, overlapped by
+  80 %. Points are now added to long edges first.
+- **Parts of NAD27 data could be shifted against each other beside data in another datum (0.3.0 to 0.7.0).** PROJ
+  chooses a datum operation for each point. In a test in Ontario, this shifted two halves of a watershed by 18 m
+  against each other, and its area was 29,897 m² instead of 32,424 m². A report, basin file or handoff package now
+  uses one operation for all layers that share a CRS.
+- **A file in a CRS without an EPSG code was read in the CRS of another file, without converting its coordinates
+  (0.3.0 to 0.7.0).** Such CRSs are custom projections, some CRSs with an Esri code, and CRSs with a height system or
+  a datum shift. If the two CRSs differed, boundaries did not overlap, and basin files could get wrong areas, `Lag`
+  and `Muskingum K`. With `w.tif` in a custom CRS in feet and the outlet in UTM, areas were 10.76 times too large.
+  `HmsBasinBuilder` now uses the CRS of `w.tif`, unless that is only a local one.
+- **Handoff packages and derived outlets were in the wrong place if their CRS was a custom projection or contained a
+  datum shift (0.3.0 to 0.7.0).** GeoJSON files held projected coordinates that programs read as degrees, or the datum
+  shift was lost.
 
 ### Added
 
 - The native-engine CI job runs the test suite on the default backend, checks that it
   resolves to native, and also runs on macOS.
+
+### If you used `HmsWatershedVerification` or `HmsBasinBuilder` in 0.3.0 to 0.7.0
+
+- Run verifications, CRS audits, figures and derived outlets again, unless all files were in one CRS in meters that
+  has an EPSG code and is not Web Mercator. Also run them again in such a CRS if it matters to you that areas in UTM
+  change by up to 0.2 %, or lengths in EPSG:5070 by up to 1.4 %.
+- Build specs, handoff packages, basin files and projects again from the original files if `w.tif`, `net.shp` or an
+  outlet is in a CRS without an EPSG code or with a datum shift. One such file is enough. If `w.tif` is in
+  longitude/latitude or Web Mercator, run TauDEM again first, with a DEM in UTM, State Plane or a similar projection.
+- Dividing old values by 10.76 or 3.28 gives approximate values on the map, not on the ground, and only if all files
+  were in one CRS in feet.
+- `Lag` is at least 5 minutes and `Muskingum K` at least 1 hour. They can look right while the areas are wrong.
+- How much simulated flows change was not measured.
+
+### Known errors of `HmsWatershedVerification` and `HmsBasinBuilder`
+
+0.7.0 has these errors too. In the first case it could give the right area by chance. Now this area is wrong as well.
+
+- **GDAL reads GeoJSON as longitude/latitude if it names no CRS or an unknown one, gives it as a link, or states it in
+  a feature instead of at the top.** Coordinates in meters or feet then pass as degrees if they are small. For a
+  square of 1 m² with EPSG:3857 in its feature, 0.7.0 reported 1 m². Now it is 12,304,814,950 m². `fallback_crs` does
+  not help. Look at `geopandas.read_file(path).crs`, and save the file with its CRS if it is not right.
+- `HmsBasinBuilder` reads a `w.tif` with only a local CRS in the CRS of an outlet or of `net.shp`.
+  `derive_taudem_boundary_outlet` without `fallback_crs` reads a watershed without a CRS in that of the seed outlet or
+  of the streams. `derive_boundary_outlet` reads streams and a seed outlet without a CRS in that of the boundary. Only
+  the unit of a local CRS is checked. If the CRS is another one, positions are wrong.
+- Without datum grids, NAD27 is converted by average shifts. PROJ states an accuracy of 5 to 20 m for most of them.
+  All layers of a watershed move together, but they can be this far from data in NAD83 or WGS 84.
+- GDAL does not keep a datum shift that a file adds to a CRS that GDAL knows. This applies to input files and to the
+  `.sqlite` file of the basin builder.
+- With only the snapped outlet, `snap_distance_m` is its attribute `Dist_moved`: in TauDEM a number of grid cells.
+- Coordinates in reports have three decimals. In longitude/latitude, they and derived outlets can be 75 m off.
+- Longitude/latitude data on both sides of 180° are compared as if the two sides were far apart. Overlaps and the
+  lengths of streams that cross 180° can be wrong.
+- Basin files get areas and lengths from the map. With `w.tif` in Web Mercator, they are too large.
+- Areas in basin files have six decimals. Subbasins below about 1.3 m² (English units) or 0.5 m² (SI) get 0.0.
+- Figure axes are labeled in meters, whatever the unit is. Rasters in another CRS than the reference boundary are
+  drawn in the wrong place. With a reference boundary in longitude/latitude, the line from an outlet to a boundary
+  ends at the point that is nearest in degrees. The distance next to it is the shortest one on the ground.
+- `write_basin_scaffold`, `write_sqlite_geometry` and `bootstrap_taudem_project` do not check all coordinates and
+  names.
+- If writing fails, for example on a full disk, an incomplete file, package or project folder remains. A project
+  folder also remains if a new name cannot be used as a file name or is already in the template, or if
+  `bootstrap_taudem_atlas14_project` cannot get its storm data. Remove the folder before you try again.
 
 ## [0.7.0] - 2026-12-19
 
