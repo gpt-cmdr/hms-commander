@@ -69,6 +69,11 @@ def test_on_ground_measures_in_unusual_crss(crs, geographic, x, y, size):
     assert on_ground([line], crs).length.sum() == pytest.approx(expected, rel=1e-5)
 
 
+def test_on_ground_ignores_missing_heights():
+    line = LineString([(500000, 4430000, math.nan), (500100, 4430000, math.nan)])
+    assert on_ground([line], "EPSG:26910").length.sum() == pytest.approx(100.04, abs=0.001)
+
+
 @pytest.mark.parametrize("scale, used", [(1e-5, True), (math.inf, False)], ids=["complete", "with-gaps"])
 def test_most_accurate_datum_operation_for_all_points_is_used(monkeypatch, scale, used):
     """PROJ returns infinity where an installed grid of datum shifts has no data."""

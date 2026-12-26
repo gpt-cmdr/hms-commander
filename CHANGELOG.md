@@ -177,8 +177,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `derive_taudem_boundary_outlet` without `fallback_crs` reads a watershed without a CRS in that of the seed outlet or
   of the streams. `derive_boundary_outlet` reads streams and a seed outlet without a CRS in that of the boundary. Only
   the unit of a local CRS is checked. If the CRS is another one, positions are wrong.
-- Without datum grids, PROJ has no datum shift from NAD27 to NAD83. Files in these two are then compared without one,
-  for example 94 m off near Seattle and 30 m in Kansas.
+- Without datum grids, NAD27 is converted by average shifts. PROJ states an accuracy of 5 to 20 m for most of them.
+  All layers of a watershed move together, but they can be this far from data in NAD83 or WGS 84.
 - GDAL does not keep a datum shift that a file adds to a CRS that GDAL knows. This applies to input files and to the
   `.sqlite` file of the basin builder.
 - With only the snapped outlet, `snap_distance_m` is its attribute `Dist_moved`: in TauDEM a number of grid cells.

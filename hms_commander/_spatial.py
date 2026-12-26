@@ -138,32 +138,39 @@ def _add_points(shape, step: float):
 
 
 def _convert(gdf, target_crs, site):
-    """Convert all points by one operation, the best for ``site``. PROJ itself chooses one for each point."""
+    """Convert all points by one operation, the best for ``site``. PROJ itself chooses one for each point.
+
+    ``TransformerGroup`` leaves out the operations by way of WGS 84 that PROJ uses if a datum grid is missing,
+    such as those from NAD27 to NAD83. If it has none for the site, convert to WGS 84 and then to the target.
+    """
 
     import numpy as np
     import shapely
+    from pyproj import CRS, Transformer
     from pyproj.transformer import TransformerGroup
 
     with warnings.catch_warnings(action="ignore"):  # About grids that are not installed
         operations = TransformerGroup(gdf.crs, target_crs, always_xy=True).transformers
-    if len(operations) < 2:
-        return gdf.to_crs(target_crs)
-    hull = site.geometry.convex_hull.to_crs(gdf.crs)
-    points, by_point, (lon, lat) = (
-        shapely.get_coordinates(hull.to_crs(crs).to_numpy()).T for crs in (gdf.crs, target_crs, "EPSG:4326")
+    points = shapely.get_coordinates(site.geometry.convex_hull.to_crs(gdf.crs).to_numpy()).T
+    by_point, (lon, lat) = (
+        np.array(Transformer.from_crs(gdf.crs, crs, always_xy=True).transform(*points))
+        for crs in (target_crs, "EPSG:4326")
     )
 
     def rank(item) -> float:
         there, area = np.array(item.transform(*points)), item.area_of_use
-        if np.allclose(there, by_point, rtol=1e-10, atol=1e-8):
+        if np.allclose(there, by_point, rtol=1e-10, atol=1e-8, equal_nan=True):
             return -1.0  # PROJ would choose it for every point
         if item.accuracy < 0 or area is None or not np.isfinite(there).all():
             return math.inf
         inside = (lon - area.west) % 360 <= ((area.east - area.west) % 360 or 360)
         return item.accuracy if (inside & (area.south <= lat) & (lat <= area.north)).all() else math.inf
 
-    operation = min(operations, key=rank)
-    if rank(operation) == math.inf:
+    operation = min(operations, key=rank, default=None)
+    if operation is None or rank(operation) == math.inf:
+        wgs84 = CRS("EPSG:4326")
+        if wgs84 not in (gdf.crs, target_crs):
+            return _convert(_convert(gdf, wgs84, site), target_crs, site)
         raise ValueError(
             f"No datum operation from {gdf.crs.name} to {target_crs.name} covers the whole area of the data. "
             "Convert the files to the datum of the second CRS first."
@@ -225,7 +232,7 @@ def on_ground(geometries, crs):
     from pyproj.crs import ProjectedCRS
     from pyproj.crs.coordinate_operation import LambertAzimuthalEqualAreaConversion
 
-    present = [geometry for geometry in geometries if geometry is not None and not geometry.is_empty]
+    present = [shapely.force_2d(geometry) for geometry in geometries if geometry is not None and not geometry.is_empty]
     if not present:
         return gpd.GeoSeries(present)
     shapes = gpd.GeoDataFrame(geometry=present, crs=crs)

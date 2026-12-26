@@ -575,10 +575,29 @@ def test_ten_meters_between_two_operations(tmp_path, crs, x, y):
     assert max(map(meters_between, ends, layer_in("EPSG:4326", [line], crs)[0].coords)) < 0.001
 
 
+@pytest.mark.parametrize("reference_crs", ["EPSG:26917", "EPSG:5070", "EPSG:4269", "EPSG:6346"])
+def test_ten_meters_in_nad27_beside_a_reference_in_nad83(tmp_path, reference_crs):
+    """PROJ would move the ends of the line to NAD83 by different operations too. The line would be 27.7 m long."""
+    crs, x, y = "EPSG:26717", 559006, 5316384
+    square, line = box(x - 90, y - 90, x + 90, y + 90), LineString([(x - 5, y), (x + 5, y)])
+    metrics = HmsWatershedVerification.verify_boundary(
+        save(tmp_path / "reference.gpkg", layer_in(reference_crs, [square], crs), reference_crs),
+        taudem_boundary_path=save(tmp_path / "boundary.gpkg", [square], crs),
+        original_outlet_path=save(tmp_path / "outlet.gpkg", [Point(line.coords[0])], crs),
+        snapped_outlet_path=save(tmp_path / "snapped.gpkg", [Point(line.coords[1])], crs),
+        stream_network_path=save(tmp_path / "net.gpkg", [line], crs),
+    )["metrics"]
+    assert metrics["polygon_overlap"]["intersection_over_union"] == pytest.approx(1, abs=1e-5)
+    assert metrics["taudem_basin_area_m2"] == pytest.approx(ground_area(square, crs), rel=2e-5)
+    assert metrics["stream_network"]["total_length_m"] == pytest.approx(ground_length(line, crs), abs=0.001)
+    assert metrics["outlet"]["snap_distance_m"] == pytest.approx(ground_length(line, crs), abs=0.001)
+
+
 @pytest.mark.parametrize("crs, cell, place", NAD27.values(), ids=NAD27)
-def test_layers_in_two_datums_fit_together(tmp_path, crs, cell, place):
-    """The run is in NAD27, the reference in WGS 84 / UTM."""
-    target = crs.replace("267", "326")
+@pytest.mark.parametrize("zone", ["326", "269"], ids=["to-wgs84", "to-nad83"])
+def test_layers_in_two_datums_fit_together(tmp_path, crs, cell, place, zone):
+    """The run is in NAD27, the reference in WGS 84 / UTM or NAD83 / UTM."""
+    target = crs.replace("267", zone)
     run = write_run(tmp_path, crs, cell, place, reference_crs=target)
     metrics = verify(run)
     outlet, snapped = layer_in(target, [run.outlet, run.snapped], crs)
@@ -615,9 +634,10 @@ def test_layers_in_two_datums_fit_together(tmp_path, crs, cell, place):
 
 
 @pytest.mark.parametrize("crs, cell, place", NAD27.values(), ids=NAD27)
-def test_handoff_layers_fit_together(tmp_path, crs, cell, place):
-    """The grid is in NAD27, net.shp and the outlet are in WGS 84 / UTM."""
-    run = write_run(tmp_path, crs, cell, place, vector_crs=crs.replace("267", "326"))
+@pytest.mark.parametrize("zone", ["326", "269"], ids=["to-wgs84", "to-nad83"])
+def test_handoff_layers_fit_together(tmp_path, crs, cell, place, zone):
+    """The grid is in NAD27, net.shp and the outlet are in WGS 84 / UTM or NAD83 / UTM."""
+    run = write_run(tmp_path, crs, cell, place, vector_crs=crs.replace("267", zone))
     spec = HmsBasinBuilder.build_taudem_hms_spec(run.root, outlet_mode="snapped")
     assert (spec["sink"]["x"], spec["sink"]["y"]) == pytest.approx(run.snapped.coords[0], abs=0.01)
     for reach, line in zip(spec["reaches"], run.reaches):
