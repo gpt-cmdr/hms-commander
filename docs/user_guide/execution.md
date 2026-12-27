@@ -36,6 +36,10 @@ flowchart TD
 
 ### Single Run
 
+Keep the original project unchanged. Compute on a disposable copy and check that
+input and output paths resolve inside that copy. HEC-HMS can rewrite project
+files even with `save_project=False`, which only omits the explicit save request.
+
 ```python
 from hms_commander import HmsCmdr
 
@@ -72,6 +76,18 @@ After the run, all of these must hold:
   `NOTE 15301` of any run. It has `NOTE 15302` ("Finished computing simulation run")
   for this run, no `ERROR` line and no `WARNING 15303` ("Aborted run").
 - The results DSS file is new, or its size, modification time or hash changed.
+- Project text files that had complete sections before launch remain readable
+  and retain those sections. HMS Commander checks the `.hms` file, registered
+  basin models, meteorologic models and control specifications, run definitions,
+  and the project's `.gage`, `.pdata` and `.grid` files. A version conversion can
+  change file sizes, section order and parameter values. A 3.x to 4.x conversion
+  may also remove the `ProjectSettings` section.
+
+If a file disappears, becomes empty or loses sections, start again from a verified
+copy. `compute_batch()` stops using that project and reports `False` for every run
+in the batch. Parallel runs use separate copies. This check does not restore files,
+verify individual parameter values or confirm that specific DSS records exist.
+Direct calls to `HmsJython.execute_script()` bypass the check.
 
 Nothing is compared with the clock. A file server whose clock differs from the
 computer running HMS Commander does not change the result. A results DSS file that

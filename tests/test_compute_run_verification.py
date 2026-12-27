@@ -512,7 +512,7 @@ def _batch_project(tmp_path, shared: bool):
     return HmsPrj().initialize(folder, hms_exe_path=install)
 
 
-def _fake_hms(monkeypatch, sections):
+def _fake_hms(monkeypatch, sections, after_compute=None):
     """
     Stand in for HEC-HMS: for each run named in the script, in order, rewrite
     that run's log with its real captured section (as HEC-HMS 4.13 rewrites a
@@ -521,7 +521,8 @@ def _fake_hms(monkeypatch, sections):
     sessions = []
 
     def execute_script(script_content, hms_exe_path, working_dir=None, **kwargs):
-        names = ast.literal_eval(re.search(r"^run_names = (\[.*\])$", script_content, re.M).group(1))
+        names = re.findall(r'^run_name = "(.*)"$', script_content, re.M) or ast.literal_eval(
+            re.search(r"^run_names = (\[.*\])$", script_content, re.M).group(1))
         sessions.append(list(names))
         stdout = ""
         for name in names:
@@ -529,6 +530,8 @@ def _fake_hms(monkeypatch, sections):
             log.write_bytes(sections[name].read_bytes())
             dss.write_bytes(f"results of {name}, session {len(sessions)}".encode())
             stdout += f"Completed: {name}\n"
+        if after_compute:
+            after_compute(Path(working_dir), names)
         return True, stdout, ""
 
     monkeypatch.setattr(HmsJython, "execute_script", staticmethod(execute_script))
@@ -555,6 +558,117 @@ def test_batch_without_shared_logs_uses_one_session(tmp_path, monkeypatch):
     sessions = _fake_hms(monkeypatch, {TENK: TENK_FINISHED, FUTURE: CASTRO_FUTURE_ABORTED})
     assert HmsCmdr.compute_batch([TENK, FUTURE], hms_object=prj) == {TENK: True, FUTURE: False}
     assert sessions == [[TENK, FUTURE]]
+
+
+@pytest.mark.parametrize("filename,damage", [
+    ("A100_1PCT.basin", "empty"),
+    ("1__24HR.met", "empty"),
+    ("Control_5.control", "missing"),
+    ("A1000000.hms", "prefix"),
+    ("A1000000.run", "prefix"),
+    ("A1000000.gage", "prefix"),
+    ("A100_1PCT.basin", "partial"),
+    ("A100_1PCT.basin", "prefix"),
+    ("A100_1PCT.basin", "open_tail"),
+    ("1__24HR.met", "prefix"),
+    ("tenk.run", "missing"),  # the run file can differ from the project stem
+])
+def test_finished_run_rejects_damaged_model(tmp_path, monkeypatch, caplog, filename, damage):
+    prj = _batch_project(tmp_path, shared=False)
+    dest = tmp_path / "copy"
+    original = (prj.project_folder / filename).read_bytes()
+    log, _, _ = HmsCmdr._run_output_files(prj.project_folder, TENK)
+    log.write_bytes(TENK_ABORTED.read_bytes())
+
+    def damage_copy(folder, names):
+        path = folder / filename
+        if damage == "missing":
+            path.unlink()
+        elif damage == "empty":
+            path.write_bytes(b"")
+        elif damage == "partial":
+            path.write_bytes(original[:16384])
+        elif damage == "open_tail":
+            path.write_bytes(original.rstrip()[:-1])
+        else:
+            # A perfectly closed first block, with every later block gone.
+            header, end, rest = original.partition(b"\nEnd:")
+            assert end and rest.strip()
+            path.write_bytes(header + end + b"\n")
+
+    _fake_hms(monkeypatch, {TENK: TENK_FINISHED}, damage_copy)
+    assert HmsCmdr.compute_run(TENK, hms_object=prj, dest_folder=dest, save_project=False) is False
+    assert (prj.project_folder / filename).read_bytes() == original
+    assert filename in caplog.text
+    assert (dest / log.name).read_bytes() == TENK_FINISHED.read_bytes()
+    assert _no_backups(dest / log.name)
+
+
+@pytest.mark.parametrize("shared,damage_on", [(False, TENK), (True, TENK), (True, FUTURE)])
+def test_batch_stops_using_a_damaged_project(tmp_path, monkeypatch, shared, damage_on):
+    prj = _batch_project(tmp_path, shared)
+
+    def truncate(folder, names):
+        if damage_on in names:
+            (folder / "1__24HR.met").write_bytes(b"")
+
+    sessions = _fake_hms(monkeypatch, {TENK: TENK_FINISHED, FUTURE: CASTRO_FUTURE_FINISHED}, truncate)
+    assert HmsCmdr.compute_batch([TENK, FUTURE], hms_object=prj) == {TENK: False, FUTURE: False}
+    if shared:
+        assert sessions == ([[TENK]] if damage_on == TENK else [[TENK], [FUTURE]])
+    else:
+        assert sessions == [[TENK, FUTURE]]
+
+
+def test_parallel_and_parameter_checks_use_only_the_working_copy(tmp_path, monkeypatch):
+    prj = _batch_project(tmp_path, shared=False)
+
+    def truncate(folder, names):
+        if TENK in names:
+            (folder / "A100_1PCT.basin").write_bytes(b"")
+
+    _fake_hms(monkeypatch, {TENK: TENK_FINISHED, FUTURE: CASTRO_FUTURE_FINISHED}, truncate)
+    assert HmsCmdr.compute_parallel([TENK, FUTURE], hms_object=prj) == {TENK: False, FUTURE: True}
+    dest = tmp_path / "modified"
+    assert HmsCmdr.compute_with_parameters(
+        TENK, "A100_1PCT", {}, hms_object=prj, dest_folder=dest
+    ) == (False, dest)
+    assert (prj.project_folder / "A100_1PCT.basin").stat().st_size > 0
+
+
+def test_valid_conversion_and_unregistered_files_do_not_fail_a_run(tmp_path, monkeypatch):
+    prj = _batch_project(tmp_path, shared=False)
+    folder = prj.project_folder
+    # Use the real 3.3 and 4.11 versions of the same project. Only a subset
+    # of the registered files ships with the 4.11 fixture.
+    files = ("A1000000.hms", "A100_1PCT.basin", "1__24HR.met", "Control_5.control",
+             "A1000000.gage", "A1000000.run")
+    for name in files:
+        shutil.copyfile(PROJECT_33 / name, folder / name)
+    shutil.copyfile(PROJECT_33 / "A100_1PCT.basin", folder / "unregistered.basin")
+
+    def convert(folder, names):
+        for name in files:
+            shutil.copyfile(PROJECT_411 / name, folder / name)
+        (folder / "unregistered.basin").unlink()
+
+    _fake_hms(monkeypatch, {TENK: TENK_FINISHED}, convert)
+    assert HmsCmdr.compute_run(TENK, hms_object=prj) is True
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_component_paths_come_from_the_working_registry(tmp_path, monkeypatch, legacy):
+    prj = _batch_project(tmp_path, shared=False)
+    folder = prj.project_folder
+    # The logical model name and its physical file name need not match.
+    target = folder / "models" / "storm event.met"
+    target.parent.mkdir()
+    (folder / "1__24HR.met").rename(target)
+    registry = prj.project_file
+    reference = "1%_24HR_Atlas14.met" if legacy else "1__24HR.met"
+    registry.write_text(registry.read_text().replace(reference, r"models\storm event.met"))
+    _fake_hms(monkeypatch, {TENK: TENK_FINISHED}, lambda folder, names: target.unlink())
+    assert HmsCmdr.compute_run(TENK, hms_object=prj) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1299,6 +1413,28 @@ def _fresh(tmp_path, project, name, stale):
     for f in stale:
         (folder / f).unlink(missing_ok=True)
     return folder
+
+
+@pytest.mark.requires_hms
+@pytest.mark.parametrize("filename, last_block", [
+    ("Tenk_1.basin", "Computation Point:"),
+    ("tenk.grid", "Grid:"),
+    ("tenk.pdata", "Table:"),
+])
+def test_tenk_loses_only_the_last_complete_block(tmp_path, monkeypatch, filename, last_block):
+    if _installed("4.13") is None:
+        pytest.skip("HEC-HMS 4.13 sample needed")
+    folder = _fresh(tmp_path, "tenk", "prefix", [])
+    prj = HmsPrj().initialize(folder, hms_exe_path=_installed("4.13"))
+
+    def truncate(folder, names):
+        path = folder / filename
+        prefix, marker, _ = path.read_bytes().rpartition(b"\n" + last_block.encode())
+        assert marker and prefix.rstrip().endswith((b"End:", b"End Computation Point:"))
+        path.write_bytes(prefix)
+
+    _fake_hms(monkeypatch, {TENK: TENK_FINISHED}, truncate)
+    assert HmsCmdr.compute_run(TENK, hms_object=prj) is False
 
 
 @pytest.mark.requires_hms
