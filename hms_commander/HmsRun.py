@@ -521,36 +521,13 @@ class HmsRun:
             new_block
         )
 
-        # Update DSS file
-        if re.search(r'\s+DSS File:', new_block):
-            new_block = re.sub(
-                r'(\s+DSS File:\s*)([^\n]*)',
-                rf'\g<1>{output_dss}',
-                new_block
-            )
-        else:
-            # Add DSS File line before End:
-            new_block = re.sub(
-                r'(End:)',
-                rf'     DSS File: {output_dss}\n\1',
-                new_block
-            )
-
-        # Update log file
-        log_name = Path(output_dss).stem + '.log'
-        if re.search(r'\s+Log File:', new_block):
-            new_block = re.sub(
-                r'(\s+Log File:\s*)([^\n]*)',
-                rf'\g<1>{log_name}',
-                new_block
-            )
-        else:
-            # Add Log File line before End:
-            new_block = re.sub(
-                r'(End:)',
-                rf'     Log File: {log_name}\n\1',
-                new_block
-            )
+        # Only the unindented outer End: closes a run. Nested managers and
+        # selected elements have their own terminators.
+        for field, value in (("DSS File", output_dss), ("Log File", Path(output_dss).stem + ".log")):
+            pattern = rf"^([ \t]+{field}:[ \t]*)[^\n]*"
+            new_block, count = re.subn(pattern, lambda m: m[1] + str(value), new_block, flags=re.MULTILINE)
+            if not count:
+                new_block = new_block.removesuffix("End:") + f"     {field}: {value}\nEnd:"
 
         # Update description
         if re.search(r'\s+Description:', new_block):
@@ -569,6 +546,10 @@ class HmsRun:
 
         # Append new block to file
         new_content = content.rstrip() + '\n\n' + new_block + '\n'
+
+        blocks["run", new_run_name.strip().casefold()] += 1
+        if _run_inventory(new_content) != (blocks, set()):
+            raise ValueError(f"Invalid cloned run structure for '{new_run_name}'. File unchanged.")
 
         HmsRun._write_file(run_file_path, new_content)
         logger.info(f"Cloned run: {source_run} → {new_run_name}")

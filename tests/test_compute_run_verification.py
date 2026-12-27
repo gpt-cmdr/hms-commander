@@ -1903,3 +1903,32 @@ def test_clone_closes_final_legacy_run_before_appending(tmp_path, source):
     prj = HmsPrj().initialize(prj.project_folder, hms_exe_path=prj.hms_exe_path)
     assert HmsRun.clone_run(source, "New", output_dss="New.dss", hms_object=prj)
     assert guard._sections(path.read_text()) == {("run", name.casefold()): 1 for name in (TENK, "Copy", "New")}
+
+
+@pytest.mark.parametrize("missing", [("Log",), ("DSS",), ("Log", "DSS")])
+def test_clone_adds_missing_outputs_only_at_outer_end(tmp_path, missing):
+    from hms_commander import HmsRun, _model_integrity as guard
+
+    prj = _batch_project(tmp_path, shared=False)
+    path = prj.project_folder / "tenk.run"
+    original = path.read_text()
+    for field in missing:
+        original = re.sub(rf"(?m)^[ \t]+{field} File:.*\n", "", original)
+    path.write_text(original)
+    assert HmsRun.clone_run(TENK, "Copy", output_dss="Copy.dss", hms_object=prj)
+    text = path.read_text()
+    assert guard._sections(text) == {("run", TENK.casefold()): 1, ("run", "copy"): 1}
+    clone = text.split("Run: Copy\n")[1]
+    assert clone.count("Time Series Results Manager End:") == 1
+    assert clone.count("Log File: Copy.log") == clone.count("DSS File: Copy.dss") == 1
+
+
+def test_clone_rejects_unbalanced_result_before_writing(tmp_path):
+    from hms_commander import HmsRun
+
+    prj = _batch_project(tmp_path, shared=False)
+    path = prj.project_folder / "tenk.run"
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="Invalid cloned run structure"):
+        HmsRun.clone_run(TENK, "Copy", description="broken\nEnd:\nRun: Unexpected", hms_object=prj)
+    assert path.read_bytes() == before

@@ -154,9 +154,13 @@ compute can't write those files in between and have its result credited to this 
 A copied `dest_folder`, and each `compute_parallel()` worker folder, are locked the
 same way while they are filled and computed.
 
-- **Independent runs are not held up.** Runs that write their own log and DSS files
-  compute at the same time, even in one project folder. Runs that share a log or DSS
-  file take turns.
+- **Use one writer per project copy for reliable verification.** Runs sharing a
+  log or DSS file take turns. Distinct outputs allow simultaneous execution,
+  but HEC-HMS can rewrite shared project components during another run's
+  verification. A partial write can fail that run or its entire batch.
+  Use `compute_parallel()` or separate `dest_folder` copies for concurrent
+  work. Keep the source unchanged while copying and use relative output paths
+  inside each copy. Run same-folder jobs sequentially.
 - **One time budget.** `timeout` (or `timeout_per_run` for `compute_parallel()`)
   covers both waiting for another compute on the same files and running HEC-HMS.
   HEC-HMS gets only the time left after any wait; in `compute_batch()` every wait
