@@ -69,6 +69,13 @@ _DSS_HASH_LIMIT_BYTES = 512 * 1024 * 1024
 _LOG_BACKUP_INFIX = ".hms-commander-prev-"
 
 
+def _engine_version(executable):
+    if not executable:
+        return ()
+    path = Path(executable)
+    return HmsJython._get_hms_version(path.parent if path.is_file() else path)
+
+
 class HmsCmdr:
     """
     HEC-HMS simulation execution - mirrors RasCmdr pattern.
@@ -512,7 +519,8 @@ class HmsCmdr:
             for name in run_names:
                 outputs.extend(HmsCmdr._run_output_files(project_folder, name)[:2])
             with OutputLock(outputs, deadline, purpose=f"batch in {Path(project_folder).name}"):
-                model.capture(Path(project_folder), run_names)
+                model.capture(Path(project_folder), run_names,
+                              engine_version=_engine_version(hms_obj.hms_exe_path))
                 if not model.intact:
                     return dict.fromkeys(run_names, False)
                 snapshots = {
@@ -877,7 +885,8 @@ class HmsCmdr:
             if model is None:
                 model = _ModelFiles()
             # A session can rewrite definitions belonging to later runs too.
-            model.capture(Path(project_folder), batch_runs or [run_name])
+            model.capture(Path(project_folder), batch_runs or [run_name],
+                          engine_version=_engine_version(hms_exe_path))
             if not model.intact:
                 return False, "", "Unable to inventory the project before compute."
             snapshot = HmsCmdr._snapshot_run(project_folder, run_name)

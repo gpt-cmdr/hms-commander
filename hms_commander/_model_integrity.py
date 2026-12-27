@@ -60,13 +60,22 @@ def _run_inventory(text: str) -> tuple[Counter, set[str]]:
     """Recognize the missing outer End: in older clone_run output in memory only."""
     parts = re.split(r"(?im)(?=^Run:)", text.lstrip("\ufeff"))
     legacy = set()
+    blocks = Counter()
     for index, block in enumerate(parts):
+        if not block.strip():
+            continue
         if (block.rstrip().endswith("Time Series Results Manager End:")
                 and "Time Series Results Manager Start:" in block):
             name = block.splitlines()[0].partition(":")[2].strip().casefold()
             legacy.add(name)
-            parts[index] = block.rstrip() + "\nEnd:\n"
-    return _sections("".join(parts)), legacy
+            if index == len(parts) - 1:
+                block = block.rstrip() + "\nEnd:\n"
+        # A later run's End: must never close an earlier truncated run.
+        closed = _sections(block)
+        if not closed:
+            return Counter(), legacy
+        blocks.update(closed)
+    return blocks, legacy
 
 
 def _settled(path: Path, good, deadline: float) -> str:
@@ -168,7 +177,7 @@ class _ModelFiles:
     legacy_runs: dict[Path, set[str]] = field(default_factory=dict)
     stale_runs: dict[Path, dict[str, set]] = field(default_factory=dict)
 
-    def capture(self, folder: Path, run_names: list[str]) -> None:
+    def capture(self, folder: Path, run_names: list[str], *, engine_version: tuple[int, ...] = ()) -> None:
         project = next(folder.glob("*.hms"), None)
         if project is None:
             return
@@ -232,13 +241,18 @@ class _ModelFiles:
                 pending -= found
         for path in paths:
             try:
-                content = _settled(path, _sections, deadline)
                 if path.suffix.lower() == ".run":
+                    content = _settled(path, lambda t: _run_inventory(t)[0], deadline)
                     blocks, legacy = _run_inventory(content)
                     self.legacy_runs[path] = legacy
+                    if legacy and not blocks:
+                        self.intact = False
+                        logger.error("Missing outer End: before the next Run: in %s after %s", path, sorted(legacy))
+                        continue
                     if legacy:
                         logger.warning("Legacy run terminators in %s for %s", path, sorted(legacy))
                 else:
+                    content = _settled(path, _sections, deadline)
                     blocks = _sections(content)
             except FileNotFoundError:
                 continue
@@ -260,10 +274,10 @@ class _ModelFiles:
                             continue
                         refs = _run_refs(attrs)
                         broken = refs & stale
-                        # HMS can discard an orphan plan on open. Require a
-                        # populated registry of that kind before inferring an orphan.
-                        broken.update(k for k in refs if k[1] and k[0] in kinds and k not in registered
-                                      and (k[0], _file_stem(k[1])) not in flat)
+                        # Only these engines prune runs with never-registered references.
+                        if (4, 1) <= engine_version < (4, 11):
+                            broken.update(k for k in refs if k[0] in kinds and k not in registered
+                                          and (k[0], _file_stem(k[1])) not in flat)
                         if broken:
                             self.stale_runs[path][name.casefold()] = broken
             elif path in required:

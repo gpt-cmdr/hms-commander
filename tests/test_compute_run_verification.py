@@ -1743,7 +1743,9 @@ def test_met_cleanup_requires_removal_of_stale_links(tmp_path, monkeypatch, prun
 
 @pytest.mark.parametrize("requested", [False, True])
 @pytest.mark.parametrize("kind", ["Basin", "Precip", "Control"])
-def test_only_unrequested_orphan_run_can_disappear(tmp_path, monkeypatch, requested, kind):
+@pytest.mark.parametrize("version,prunes", [((4, 0), False), ((4, 1), True), ((4, 10), True),
+                                             ((4, 11), False), ((4, 13), False), ((), False)])
+def test_only_unrequested_orphan_run_can_disappear(tmp_path, monkeypatch, requested, kind, version, prunes):
     from hms_commander import _model_integrity as guard
 
     monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
@@ -1752,9 +1754,9 @@ def test_only_unrequested_orphan_run_can_disappear(tmp_path, monkeypatch, reques
     original = path.read_text()
     path.write_text(original + f"\nRun: Old plan\n     {kind}: Retired_component\nEnd:\n")
     model = guard._ModelFiles()
-    model.capture(folder, ["Old plan"] if requested else [TENK])
+    model.capture(folder, ["Old plan"] if requested else [TENK], engine_version=version)
     path.write_text(original)
-    assert model.verify() is (not requested)
+    assert model.verify() is (prunes and not requested)
 
 @pytest.mark.parametrize("label", ["Meteorology", "Precipitation", "Met", "Precip"])
 def test_requested_weather_alias_blocks_empty_input(tmp_path, monkeypatch, label):
@@ -1867,3 +1869,37 @@ def test_shared_batch_allows_met_cleanup_after_registry_pruning(tmp_path, monkey
     sessions = _fake_hms(monkeypatch, {TENK: TENK_FINISHED, FUTURE: CASTRO_FUTURE_FINISHED}, cleanup)
     assert HmsCmdr.compute_batch([TENK, FUTURE], hms_object=prj) == {TENK: True, FUTURE: True}
     assert sessions == [[TENK], [FUTURE]]
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_old_clone_before_another_run_blocks_compute_and_clone(tmp_path, monkeypatch, closed):
+    from hms_commander import HmsRun, _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    prj = _batch_project(tmp_path, shared=False)
+    path = prj.project_folder / "tenk.run"
+    original = path.read_text()
+    clone = original.replace("Run: " + TENK, "Run: Copy").rstrip().removesuffix("End:")
+    path.write_text(original + "\n" + clone + "\n" + clone.replace("Run: Copy", "Run: Later")
+                    + ("End:\n" if closed else ""))
+    before = path.read_bytes()
+    sessions = _fake_hms(monkeypatch, {TENK: TENK_FINISHED})
+    assert not HmsCmdr.compute_run(TENK, hms_object=prj)
+    assert not sessions
+    with pytest.raises(ValueError, match="Incomplete run file"):
+        HmsRun.clone_run(TENK, "New", hms_object=prj)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("source", [TENK, "Copy"])
+def test_clone_closes_final_legacy_run_before_appending(tmp_path, source):
+    from hms_commander import HmsRun, _model_integrity as guard
+
+    prj = _batch_project(tmp_path, shared=False)
+    path = prj.project_folder / "tenk.run"
+    original = path.read_text()
+    clone = original.replace("Run: " + TENK, "Run: Copy").rstrip().removesuffix("End:")
+    path.write_text(original + "\n" + clone)
+    prj = HmsPrj().initialize(prj.project_folder, hms_exe_path=prj.hms_exe_path)
+    assert HmsRun.clone_run(source, "New", output_dss="New.dss", hms_object=prj)
+    assert guard._sections(path.read_text()) == {("run", name.casefold()): 1 for name in (TENK, "Copy", "New")}

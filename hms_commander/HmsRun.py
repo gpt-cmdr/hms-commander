@@ -471,6 +471,15 @@ class HmsRun:
         # Read run file
         content = HmsRun._read_file(run_file_path)
 
+        from ._model_integrity import _run_inventory
+
+        blocks, legacy = _run_inventory(content)
+        if not blocks:
+            raise ValueError(f"Incomplete run file {run_file_path}. Check for a missing End: before the next Run:")
+        if legacy:
+            logger.warning("Closing the final legacy run in %s before cloning", run_file_path)
+            content = content.rstrip() + "\nEnd:\n"
+
         # Extract the source run block
         escaped_name = re.escape(source_run)
         block_pattern = rf'^\ufeff?(Run:\s*{escaped_name}\s*\n.*?^End:)'
