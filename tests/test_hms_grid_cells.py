@@ -479,6 +479,19 @@ def test_descending_unsigned_longitudes_do_not_wrap(tmp_path):
     assert float(lines[0][4]) == pytest.approx(ground_km2(0.8, 0.6, 0.9), abs=1e-4)
 
 
+@pytest.mark.parametrize("options", [{}, {"cell_size_km": 111.0}], ids=["ground", "nominal"])
+def test_descending_unsigned_grid_coords_do_not_wrap(tmp_path, options):
+    out, polygon = tmp_path / "cells", box(264.6, 0.6, 265.4, 0.9)
+    lon, lat = np.array([266, 265, 264], dtype="uint16"), np.array([1, 0], dtype="uint8")
+    HmsGrid.map_grid_to_subbasins({"A": polygon}, (lon, lat), out, **options)
+    lines = [line.split() for line in out.read_text().splitlines() if "GRIDCELL" in line]
+    HmsGrid.map_grid_to_subbasins({"A": polygon}, (lon.astype(float), lat.astype(float)), out, **options)
+    assert lines == [line.split() for line in out.read_text().splitlines() if "GRIDCELL" in line]
+    assert len(lines) == 1
+    expected = 111.0**2 * 0.8 * 0.3 if options else ground_km2(0.8, 0.6, 0.9)
+    assert float(lines[0][4]) == pytest.approx(expected, abs=1e-2)
+
+
 def assert_refused(tmp_path, dataset, message):
     (tmp_path / "cells").write_text("old")
     with pytest.raises(ValueError, match=message):

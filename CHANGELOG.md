@@ -168,9 +168,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Longitudes from 0 to 360 degrees.** `map_aorc_to_subbasins` finds the cells of a
   subbasin at -95 degrees in a file with longitudes from 0 to 360, and of one at 265
   degrees in a file from -180 to 180. This needs all subbasins of the call to lie beyond the
-  same edge of the grid. Otherwise give subbasins and rainfall the same longitudes, or use
-  one call per subbasin. Versions 0.2.0 to 0.7.0 left such subbasins out of the cell file
-  without an error.
+  same edge of the grid. Otherwise give subbasins and rainfall the same longitudes. One call
+  per subbasin also helps, but only if no subbasin crosses an edge of the grid. Versions
+  0.2.0 to 0.7.0 left such subbasins out of the cell file without an error.
   - *Make again:* cell files that lack subbasins.
 - **Cell numbers are whole numbers of any size.** With a `grid_origin` of floats, versions
   0.2.0 to 0.7.0 wrote numbers such as `601.0`, which `read_hrapcells` cannot read. NumPy

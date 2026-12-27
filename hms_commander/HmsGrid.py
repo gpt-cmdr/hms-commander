@@ -287,7 +287,11 @@ End:
         output_path = Path(output_hrapcells)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        lon_coords, lat_coords = grid_coords
+        # Differences of unsigned integers would wrap around
+        lon_coords, lat_coords = (
+            axis.astype(float) if axis.dtype.kind in "iu" else axis
+            for axis in map(np.asarray, grid_coords)
+        )
         n_lon = len(lon_coords)
         n_lat = len(lat_coords)
 
@@ -489,7 +493,7 @@ End:
                 if str(attrs.get(key, expected)).strip().lower() != expected.lower():
                     refuse(f"the {key} of {axis!r} is {attrs[key]!r}")
             centers = rain[axis].values
-            # Differences of unsigned integers would wrap around
+            # As in map_grid_to_subbasins
             axes.append(centers.astype(float) if centers.dtype.kind in "iu" else centers)
         return axes
 
@@ -564,7 +568,8 @@ End:
             - Uses map_grid_to_subbasins() internally; see its notes on cell numbers
             - If all subbasins lie beyond the same edge of the grid, its longitudes are
               shifted by 360 degrees. Otherwise give subbasins and rainfall the same
-              longitudes (-180 to 180 or 0 to 360), or use one call per subbasin.
+              longitudes (-180 to 180 or 0 to 360). One call per subbasin also helps, but
+              only if no subbasin crosses an edge of the grid.
             - See tenk/regions/hrapcells for reference format
         """
         try:
