@@ -1553,3 +1553,88 @@ def test_castro_batch_with_a_shared_log_reports_an_aborted_run(tmp_path):
     }
     log = (shared / "shared.log").read_text()
     assert 'WARNING 15303:  Aborted run "Future"' in log and "ERROR 42282" in log
+
+@pytest.mark.parametrize("requested,drop_registry,ok", [
+    (False, True, True), (True, True, False), (False, False, False),
+])
+def test_stale_run_cleanup_requires_lost_registry_target(tmp_path, monkeypatch, requested, drop_registry, ok):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    folder = _batch_project(tmp_path, shared=False).project_folder
+    model = guard._ModelFiles()
+    model.capture(folder, ["1% A120D Split"] if requested else [TENK])
+    if drop_registry:
+        hms = folder / "A1000000.hms"
+        hms.write_text(re.sub(r"(?ms)^Basin: 1PCT_A120D_Split\n.*?^End:", "", hms.read_text()))
+    runs = folder / "A1000000.run"
+    runs.write_text(re.sub(r"(?ms)^Run: 1% A120D Split\n.*?^End:", "", runs.read_text()))
+    assert model.verify() is ok
+
+
+def test_clone_preserves_manager_and_outer_terminators(tmp_path):
+    from hms_commander import HmsRun
+    from hms_commander._model_integrity import _sections
+
+    prj = _batch_project(tmp_path, shared=False)
+    runs = prj.project_folder / "A1000000.run"
+    before = _sections(runs.read_text())
+    assert HmsRun.clone_run("1%(100YR)RUN", "Copy", output_dss="Copy.dss", hms_object=prj)
+    before["run", "copy"] += 1
+    assert _sections(runs.read_text()) == before
+
+
+@pytest.mark.parametrize("old_version,linked,ok", [
+    ("2.2.1", False, True), ("2.2.1", True, False), ("4.11", False, False),
+])
+def test_legacy_met_conversion_keeps_linked_subbasins(tmp_path, monkeypatch, old_version, linked, ok):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    folder = _batch_project(tmp_path, shared=False).project_folder
+    met = folder / "1__24HR.met"
+    # Legacy M3 frequency storm headers, reduced to the affected sections.
+    met.write_text(f"Precip: 1%_24HR\n     Version: {old_version}\nEnd:\n"
+                   "Method Parameters: Frequency Based Hypothetical\nEnd:\nSubbasin: S1\nEnd:\n")
+    model = guard._ModelFiles()
+    model.capture(folder, [TENK])
+    link = "     Use Basin Model: A100_1PCT\n" if linked else ""
+    met.write_text(f"Meteorology: 1%_24HR\n     Version: 4.11\n{link}End:\n"
+                   "Precip Method Parameters: Frequency Based Hypothetical\nEnd:\n")
+    assert model.verify() is ok
+
+
+def test_transient_rewrite_does_not_hide_permanent_damage(tmp_path, monkeypatch):
+    from hms_commander import _model_integrity as guard
+
+    folder = _batch_project(tmp_path, shared=False).project_folder
+    target = folder / "A100_1PCT.basin"
+    original = target.read_bytes()
+    model = guard._ModelFiles()
+    monkeypatch.setattr(guard.time, "sleep", lambda _: target.write_bytes(original))
+    target.write_bytes(b"")
+    model.capture(folder, [TENK])
+    assert target in model.before
+    target.write_bytes(b"")
+    assert model.verify()
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    target.write_bytes(b"")
+    assert not model.verify()
+
+
+@pytest.mark.parametrize("version,keep_snow,ok", [("4.9", True, True), ("4.9", False, False), ("4.10", False, True)])
+def test_weather_section_migrations(tmp_path, monkeypatch, version, keep_snow, ok):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    folder = _batch_project(tmp_path, shared=False).project_folder
+    met = folder / "1__24HR.met"
+    snow = "Snow Method Parameters: Gridded Temperature Index\nEnd:\n"
+    original = ("Meteorology: Storm\n     Version: 4.8\nEnd:\n"
+                "Short-Wave Radiation Method Parameters: Gridded Shortwave\nEnd:\n"
+                "Long-Wave Radiation Method Parameters: Gridded Longwave\nEnd:\n")
+    met.write_text(original + snow)
+    model = guard._ModelFiles()
+    model.capture(folder, [TENK])
+    met.write_text(original.replace("4.8", version).replace("-Wave", "wave") + (snow if keep_snow else ""))
+    assert model.verify() is ok

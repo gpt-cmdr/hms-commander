@@ -81,12 +81,18 @@ After the run, all of these must hold:
   basin models, meteorologic models and control specifications, run definitions,
   and the project's `.gage`, `.pdata` and `.grid` files. A version conversion can
   change file sizes, section order and parameter values. A 3.x to 4.x conversion
-  may also remove the `ProjectSettings` section.
+  may also remove the `ProjectSettings` section and unlinked meteorologic
+  subbasins. The check allows renamed weather sections, migration of snow
+  parameters in 4.10, and cleanup of missing or empty registry targets and
+  their unrequested runs.
 
 If HMS Commander cannot read the project file, it stops before launching HEC-HMS.
 A batch checks all requested run definitions from the first session onward.
 If a file disappears, becomes empty or loses sections, start again from a verified
-copy. `compute_batch()` stops using that project and reports `False` for every run
+copy. Reusing the damaged folder can make a later check accept a shortened
+file as its starting point. The check briefly retries incomplete reads during
+concurrent writes. Use separate copies to avoid overlapping project rewrites.
+`compute_batch()` stops using that project and reports `False` for every run
 in the batch. Parallel runs use separate copies. This check does not restore files,
 verify individual parameter values or confirm that specific DSS records exist.
 Direct calls to `HmsJython.execute_script()` bypass the check.

@@ -473,8 +473,8 @@ class HmsRun:
 
         # Extract the source run block
         escaped_name = re.escape(source_run)
-        block_pattern = rf'(Run:\s*{escaped_name}\s*\n.*?End:)'
-        match = re.search(block_pattern, content, re.DOTALL)
+        block_pattern = rf'(^Run:\s*{escaped_name}\s*\n.*?^End:)'
+        match = re.search(block_pattern, content, re.DOTALL | re.MULTILINE)
 
         if not match:
             raise ValueError(f"Could not find run block for '{source_run}'")
