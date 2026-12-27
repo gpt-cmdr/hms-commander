@@ -75,7 +75,8 @@ class _ModelFiles:
         try:
             text = HmsFileParser.read_file(project).lstrip("\ufeff")
         except OSError as exc:
-            logger.warning("Could not check %s before compute (%s).", project.name, exc)
+            self.intact = False
+            logger.error("Could not check %s before compute (%s).", project.name, exc)
             return
         if blocks := _sections(text):
             self.before[project] = blocks

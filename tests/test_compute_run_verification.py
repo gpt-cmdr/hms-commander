@@ -620,6 +620,36 @@ def test_batch_stops_using_a_damaged_project(tmp_path, monkeypatch, shared, dama
         assert sessions == [[TENK, FUTURE]]
 
 
+def test_shared_log_checks_later_run_file_before_second_session(tmp_path, monkeypatch):
+    prj = _batch_project(tmp_path, shared=True)
+
+    def truncate(folder, names):
+        if TENK in names:
+            (folder / "castro.run").write_bytes(b"")
+
+    sessions = _fake_hms(monkeypatch, {TENK: TENK_FINISHED, FUTURE: CASTRO_FUTURE_FINISHED}, truncate)
+    assert HmsCmdr.compute_batch([TENK, FUTURE], hms_object=prj) == {TENK: False, FUTURE: False}
+    assert sessions == [[TENK]]
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_batch_rejects_unreadable_project_before_launch(tmp_path, monkeypatch, shared):
+    from hms_commander._parsing import HmsFileParser
+
+    prj = _batch_project(tmp_path, shared)
+    read = HmsFileParser.read_file
+
+    def unavailable(path, *args, **kwargs):
+        if Path(path).suffix == ".hms":
+            raise PermissionError("unavailable for integrity check")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(HmsFileParser, "read_file", staticmethod(unavailable))
+    sessions = _fake_hms(monkeypatch, {TENK: TENK_FINISHED, FUTURE: CASTRO_FUTURE_FINISHED})
+    assert HmsCmdr.compute_batch([TENK, FUTURE], hms_object=prj) == {TENK: False, FUTURE: False}
+    assert sessions == []
+
+
 def test_parallel_and_parameter_checks_use_only_the_working_copy(tmp_path, monkeypatch):
     prj = _batch_project(tmp_path, shared=False)
 

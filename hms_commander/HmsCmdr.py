@@ -493,6 +493,7 @@ class HmsCmdr:
                     additional_java_opts=additional_java_opts,
                     deadline=deadline,
                     model=model,
+                    batch_runs=run_names,
                 )
                 if not model.intact:
                     results = dict.fromkeys(run_names, False)
@@ -512,6 +513,8 @@ class HmsCmdr:
                 outputs.extend(HmsCmdr._run_output_files(project_folder, name)[:2])
             with OutputLock(outputs, deadline, purpose=f"batch in {Path(project_folder).name}"):
                 model.capture(Path(project_folder), run_names)
+                if not model.intact:
+                    return dict.fromkeys(run_names, False)
                 snapshots = {
                     name: HmsCmdr._snapshot_run(project_folder, name)
                     for name in run_names
@@ -842,6 +845,7 @@ class HmsCmdr:
         additional_java_opts: Optional[List[str]] = None,
         deadline: Optional[float] = None,
         model: Optional[_ModelFiles] = None,
+        batch_runs: Optional[List[str]] = None,
     ) -> Tuple[bool, str, str]:
         """
         Lock one run's outputs, snapshot them, execute ``script`` in
@@ -872,7 +876,10 @@ class HmsCmdr:
                         purpose=f"run '{run_name}' in {Path(project_folder).name}"):
             if model is None:
                 model = _ModelFiles()
-            model.capture(Path(project_folder), [run_name])
+            # A session can rewrite definitions belonging to later runs too.
+            model.capture(Path(project_folder), batch_runs or [run_name])
+            if not model.intact:
+                return False, "", "Unable to inventory the project before compute."
             snapshot = HmsCmdr._snapshot_run(project_folder, run_name)
             run_budget = remaining(deadline)
             if run_budget <= 0:

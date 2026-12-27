@@ -83,6 +83,8 @@ After the run, all of these must hold:
   change file sizes, section order and parameter values. A 3.x to 4.x conversion
   may also remove the `ProjectSettings` section.
 
+If HMS Commander cannot read the project file, it stops before launching HEC-HMS.
+A batch checks all requested run definitions from the first session onward.
 If a file disappears, becomes empty or loses sections, start again from a verified
 copy. `compute_batch()` stops using that project and reports `False` for every run
 in the batch. Parallel runs use separate copies. This check does not restore files,
