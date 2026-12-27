@@ -18,6 +18,8 @@ _SETTLE_SECONDS = 1.5
 # Headers that newer HEC-HMS versions write under another name.
 _RENAMED = {
     "met": "meteorology",
+    "meteorologic model": "meteorology",
+    "control specifications": "control",
     "precip": "meteorology",
     "precipitation": "meteorology",
     "method parameters": "precip method parameters",
@@ -96,21 +98,40 @@ def _lost(
 
 
 def _run_refs(attrs: dict[str, str]) -> set[tuple[str, str]]:
-    return {(_RENAMED.get(k.casefold(), k.casefold()), v.strip().casefold())
-            for k, v in attrs.items() if k.casefold() in ("basin", "precip", "control")}
+    refs = set()
+    for key, value in attrs.items():
+        kind = _RENAMED.get(key.casefold(), key.casefold())
+        if kind in ("basin", "meteorology", "control"):
+            refs.add((kind, value.strip().casefold()))
+    return refs
+
+
+def _file_stem(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_+.]", "_", name)
+
+
+def _flat_components(project: Path, text: str) -> dict[tuple[str, str], Path]:
+    """Index legacy file references by component kind and physical file stem."""
+    entries = {}
+    for label, filename in re.findall(
+        r"^[ \t]*(Basin|Precip|Precipitation|Meteorology|Meteorologic Model|Met|Control"
+        r"|Control Specifications) File:[ \t]*([^\r\n]+)$",
+        text, re.MULTILINE | re.IGNORECASE,
+    ):
+        kind = _RENAMED.get(label.casefold(), label.casefold())
+        path = Path(filename.strip().replace("\\", "/"))
+        ext = {"basin": ".basin", "meteorology": ".met", "control": ".control"}[kind]
+        if "\x00" not in filename and path.suffix.casefold() == ext:
+            entries[kind, path.stem.casefold()] = project.parent / path
+    return entries
 
 
 def _component_paths(project: Path, text: str) -> set[Path]:
     """Follow the registry and the project stem, even in a renamed working copy."""
     title = re.search(r"^Project:[ \t]*(.+?)[ \t]*$", text, re.MULTILINE)
-    stems = {project.stem} | ({re.sub(r"[^A-Za-z0-9_+.]", "_", title[1])} if title else set())
+    stems = {project.stem} | ({_file_stem(title[1])} if title else set())
     paths = {project.with_name(stem + ext) for stem in stems for ext in (".run", ".gage", ".pdata", ".grid")}
-    # Older projects also use flat entries, for example "Met File: storm.met".
-    names = re.findall(
-        r"^[ \t]*(?:Basin|Precipitation|Meteorology|Meteorologic Model|Met|Control"
-        r"|Control Specifications) File:[ \t]*(.+)$",
-        text, re.MULTILINE | re.IGNORECASE,
-    )
+    names = []
     for _, _, _, attrs in iter_project_blocks(text):
         names.append(attrs.get("Filename") or attrs.get("FileName", ""))
     for name in names:
@@ -148,11 +169,14 @@ class _ModelFiles:
             self.intact = False
             logger.error("Could not check %s before compute (%s).", project.name, exc)
             return
+        flat = _flat_components(project, text)
+        registered.update(flat)
+        basins.update({name: path for (kind, name), path in flat.items() if kind == "basin"})
         if blocks := _sections(text):
             # HEC-HMS drops an entry when its component file is missing or empty.
             for _, kind, name, attrs in iter_project_blocks(text):
                 file = attrs.get("Filename") or attrs.get("FileName")
-                if file and kind.casefold() in ("basin", "precipitation", "meteorology", "met", "control"):
+                if file and _RENAMED.get(kind.casefold(), kind.casefold()) in ("basin", "meteorology", "control"):
                     file = project.parent / file.strip().replace("\\", "/")
                     kind = kind.casefold()
                     key = (_RENAMED.get(kind, kind), name.casefold())
@@ -172,7 +196,7 @@ class _ModelFiles:
             self.legacy_project = bool(re.search(r"^\s*Version:\s*3\.", text, re.MULTILINE))
         else:
             logger.warning("Cannot inventory incomplete project sections in %s", project)
-        paths = _component_paths(project, text)
+        paths = _component_paths(project, text) | set(flat.values())
         # Match the first .run file defining each requested run, as _run_output_files does.
         pending = set(run_names)
         for path in sorted(folder.glob("*.run")):
@@ -186,7 +210,11 @@ class _ModelFiles:
                 paths.add(path)
                 required.add(path)
                 for name in found:
-                    required.update(registered[k] for k in _run_refs(runs[name]) if k in registered)
+                    for kind, ref in _run_refs(runs[name]):
+                        # Prefer the explicit logical name over the legacy HMS filename.
+                        target = registered.get((kind, ref)) or flat.get((kind, _file_stem(ref)))
+                        if target is not None:
+                            required.add(target)
                 pending -= found
         for path in paths:
             try:
@@ -214,7 +242,8 @@ class _ModelFiles:
                         # HMS can discard an orphan plan on open. Require a
                         # populated basin registry before inferring an orphan.
                         if basins:
-                            broken.update(k for k in refs if k[0] == "basin" and k not in registered)
+                            broken.update(k for k in refs if k[0] == "basin" and k not in registered
+                                          and ("basin", _file_stem(k[1])) not in flat)
                         if broken:
                             self.stale_runs[path][name.casefold()] = broken
             elif path in required:

@@ -1754,3 +1754,61 @@ def test_only_unrequested_orphan_run_can_disappear(tmp_path, monkeypatch, reques
     model.capture(folder, ["Old plan"] if requested else [TENK])
     path.write_text(original)
     assert model.verify() is (not requested)
+
+@pytest.mark.parametrize("label", ["Meteorology", "Precipitation", "Met", "Precip"])
+def test_requested_weather_alias_blocks_empty_input(tmp_path, monkeypatch, label):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    prj = _batch_project(tmp_path, shared=False)
+    runs = prj.project_folder / "A1000000.run"
+    runs.write_text(runs.read_text().replace("Precip:", f"{label}:"))
+    (prj.project_folder / "1__24HR.met").write_bytes(b"")
+    sessions = _fake_hms(monkeypatch, {})
+    assert not HmsCmdr.compute_run("1%(100YR)RUN", hms_object=prj)
+    assert sessions == []
+
+
+@pytest.mark.parametrize("label,filename", [
+    ("Basin", "A100_1PCT.basin"), ("Met", "1__24HR.met"), ("Control", "Control_5.control"),
+])
+def test_flat_registration_blocks_empty_requested_file(tmp_path, monkeypatch, label, filename):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    prj = _batch_project(tmp_path, shared=False)
+    prj.project_file.write_text(f"Project: A1000000\n     {label} File: {filename}\nEnd:\n")
+    (prj.project_folder / filename).write_bytes(b"")
+    sessions = _fake_hms(monkeypatch, {})
+    assert not HmsCmdr.compute_run("1%(100YR)RUN", hms_object=prj)
+    assert sessions == []
+
+
+def test_clone_first_run_with_bom(tmp_path):
+    from hms_commander import HmsRun
+
+    prj = _batch_project(tmp_path, shared=False)
+    runs = prj.project_folder / "A1000000.run"
+    bom = b"\xef\xbb\xbf"
+    runs.write_bytes(bom + runs.read_bytes())
+    assert HmsRun.clone_run("1%(100YR)RUN", "Copy", output_dss="Copy.dss", hms_object=prj)
+    data = runs.read_bytes()
+    assert data.startswith(bom) and data.count(bom) == 1
+    assert b"Run: Copy" in data and data.rstrip().endswith(b"\nEnd:")
+
+
+@pytest.mark.parametrize("label", ["Meteorology", "Precipitation", "Met"])
+def test_unrequested_weather_alias_follows_stale_registry_cleanup(tmp_path, monkeypatch, label):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    folder = _batch_project(tmp_path, shared=False).project_folder
+    registry = folder / "A1000000.hms"
+    runs = folder / "A1000000.run"
+    original = runs.read_text()
+    runs.write_text(original + f"\nRun: Old storm\n     {label}: 10%_24HR\nEnd:\n")
+    model = guard._ModelFiles()
+    model.capture(folder, [TENK])
+    registry.write_text(re.sub(r"(?ms)^Precipitation: 10%_24HR\n.*?^End:", "", registry.read_text()))
+    runs.write_text(original)
+    assert model.verify()
