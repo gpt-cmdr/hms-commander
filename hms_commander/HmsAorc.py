@@ -635,7 +635,9 @@ class HmsAorc:
             with ``target_crs``, if ``ras-commander-fast-dss`` is not installed.
         ValueError
             If ``target_crs``, ``cell_size``, ``resample_method`` or ``envelope``
-            is invalid, or the NetCDF lattice is not evenly spaced.
+            is invalid, or the NetCDF lattice is not evenly spaced. Without
+            ``target_crs``, also if latitudes or longitudes descend in a file whose
+            axes are not in the order (time, latitude, longitude).
         FileNotFoundError
             If input NetCDF file does not exist.
         RuntimeError
@@ -679,6 +681,14 @@ class HmsAorc:
         - By default data is written in WGS84 (lat/lon) coordinate system; with
           ``target_crs="SHG"`` it is warped to SHG Albers grid records, so the
           basin's cells must be SHG cells
+        - The file needs longitudes in degrees east and latitudes in degrees north.
+          This is not checked.
+        - The position of a WGS84 record can be up to one cell too far east and north,
+          and off by more in large grids with single-precision coordinates. Latitudes
+          or longitudes that descend in a (time, latitude, longitude) file are stored
+          in reverse. Make the cell file from the same file, with the record's
+          ``lower_left_cell`` as ``grid_origin`` (see
+          ``HmsGrid.map_grid_to_subbasins``).
         - Each hourly timestep is written as a separate DSS grid record
         - An AORC stamp T is the end of its hour (NWS OWP AORC v1.1 methods, section
           4.1), so the record's D part is T - 1h and its E part is T: the stamp
@@ -726,8 +736,18 @@ class HmsAorc:
         lon_coords = ds[lon_dim].values
         time_coords = ds['time'].values
 
-        # Get grid data (time, lat, lon)
-        grid_data = ds.values
+        # Get grid data (time, lat, lon); the file may have another order of the axes
+        ordered = ds.transpose(..., lat_dim, lon_dim)
+        if target_crs is None and ordered.dims != ds.dims and any(
+            (c[1:] < c[:-1]).any() for c in (lat_coords, lon_coords)
+        ):
+            raise ValueError(
+                f"The axes of {netcdf_file.name} are in the order {ds.dims}, and its "
+                "latitudes or longitudes descend. Sort the coordinates and the "
+                "rainfall together into ascending order. Then make the DSS file and "
+                "the cell file again from the sorted file."
+            )
+        grid_data = ordered.values
 
         # Handle case where lat might be first (time, lat, lon expected)
         if grid_data.ndim == 3:

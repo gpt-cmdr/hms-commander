@@ -16,6 +16,8 @@ from shapely.geometry import LineString, Point, Polygon
 
 from hms_commander._spatial import attach_crs, on_ground, reproject, resolve_crs, single_geometry, write_json
 
+pytestmark = pytest.mark.requires_gis
+
 
 def test_resolve_crs_uses_fallback_when_primary_missing():
     crs = resolve_crs(None, fallback_crs="EPSG:4326")
