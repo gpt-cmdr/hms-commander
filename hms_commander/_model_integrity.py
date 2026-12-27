@@ -56,6 +56,19 @@ def _sections(text: str) -> Counter[tuple[str, str]]:
     return blocks if header is None else Counter()
 
 
+def _run_inventory(text: str) -> tuple[Counter, set[str]]:
+    """Recognize the missing outer End: in older clone_run output in memory only."""
+    parts = re.split(r"(?im)(?=^Run:)", text.lstrip("\ufeff"))
+    legacy = set()
+    for index, block in enumerate(parts):
+        if (block.rstrip().endswith("Time Series Results Manager End:")
+                and "Time Series Results Manager Start:" in block):
+            name = block.splitlines()[0].partition(":")[2].strip().casefold()
+            legacy.add(name)
+            parts[index] = block.rstrip() + "\nEnd:\n"
+    return _sections("".join(parts)), legacy
+
+
 def _settled(path: Path, good, deadline: float) -> str:
     """Read ``path``, waiting briefly while another compute may be rewriting it."""
     while True:
@@ -152,6 +165,7 @@ class _ModelFiles:
     legacy_project: bool = False
     met_cleanup: dict[Path, tuple[set, set]] = field(default_factory=dict)
     versions: dict[Path, tuple[int, ...]] = field(default_factory=dict)
+    legacy_runs: dict[Path, set[str]] = field(default_factory=dict)
     stale_runs: dict[Path, dict[str, set]] = field(default_factory=dict)
 
     def capture(self, folder: Path, run_names: list[str]) -> None:
@@ -219,7 +233,13 @@ class _ModelFiles:
         for path in paths:
             try:
                 content = _settled(path, _sections, deadline)
-                blocks = _sections(content)
+                if path.suffix.lower() == ".run":
+                    blocks, legacy = _run_inventory(content)
+                    self.legacy_runs[path] = legacy
+                    if legacy:
+                        logger.warning("Legacy run terminators in %s for %s", path, sorted(legacy))
+                else:
+                    blocks = _sections(content)
             except FileNotFoundError:
                 continue
             except OSError as exc:
@@ -234,16 +254,16 @@ class _ModelFiles:
                 if registered and path.suffix.lower() == ".run":
                     self.stale_runs[path] = {}
                     requested = {n.casefold() for n in run_names}
+                    kinds = {kind for kind, _ in registered}
                     for name, attrs in HmsFileParser.parse_blocks(content, "Run").items():
                         if name.casefold() in requested:
                             continue
                         refs = _run_refs(attrs)
                         broken = refs & stale
                         # HMS can discard an orphan plan on open. Require a
-                        # populated basin registry before inferring an orphan.
-                        if basins:
-                            broken.update(k for k in refs if k[0] == "basin" and k not in registered
-                                          and ("basin", _file_stem(k[1])) not in flat)
+                        # populated registry of that kind before inferring an orphan.
+                        broken.update(k for k in refs if k[1] and k[0] in kinds and k not in registered
+                                      and (k[0], _file_stem(k[1])) not in flat)
                         if broken:
                             self.stale_runs[path][name.casefold()] = broken
             elif path in required:
@@ -255,14 +275,12 @@ class _ModelFiles:
 
         for path, names in links.items():
             linked = [basins[n] for n in names if n in basins]
-            # Ignore only references unique to a known stale basin.
-            if not any(("basin", n) in stale for n in names):
+            # HMS drops links to every basin that is not registered or has no file.
+            obsolete = {("basin", n) for n in names if n not in basins}
+            if not obsolete:
                 continue
-            if linked and all(b in self.before for b in linked) and all(
-                ("basin", n) in registered for n in names
-            ):
+            if linked and all(b in self.before for b in linked):
                 kept = {k for b in linked for k in self.before[b] if k[0] == "subbasin"}
-                obsolete = {("basin", n) for n in names} & stale
                 unused = {k for k in self.before[path] if k[0] == "subbasin" and k not in kept}
                 self.met_cleanup[path] = obsolete, unused
 
@@ -280,7 +298,12 @@ class _ModelFiles:
                         expected.pop(("run", name), None)
 
             def inspect(text):
-                current = _sections(text)
+                if path in self.legacy_runs:
+                    current, legacy = _run_inventory(text)
+                    if legacy - self.legacy_runs[path]:
+                        return Counter(), expected
+                else:
+                    current = _sections(text)
                 missing = _lost(path.suffix.lower(), expected, current, text,
                                 self.legacy_project, self.versions.get(path, ()))
                 if current and missing and path in self.met_cleanup:

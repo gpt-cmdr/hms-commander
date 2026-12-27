@@ -1742,14 +1742,15 @@ def test_met_cleanup_requires_removal_of_stale_links(tmp_path, monkeypatch, prun
 
 
 @pytest.mark.parametrize("requested", [False, True])
-def test_only_unrequested_orphan_run_can_disappear(tmp_path, monkeypatch, requested):
+@pytest.mark.parametrize("kind", ["Basin", "Precip", "Control"])
+def test_only_unrequested_orphan_run_can_disappear(tmp_path, monkeypatch, requested, kind):
     from hms_commander import _model_integrity as guard
 
     monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
     folder = _batch_project(tmp_path, shared=False).project_folder
     path = folder / "A1000000.run"
     original = path.read_text()
-    path.write_text(original + "\nRun: Old plan\n     Basin: Retired_basin\nEnd:\n")
+    path.write_text(original + f"\nRun: Old plan\n     {kind}: Retired_component\nEnd:\n")
     model = guard._ModelFiles()
     model.capture(folder, ["Old plan"] if requested else [TENK])
     path.write_text(original)
@@ -1812,3 +1813,57 @@ def test_unrequested_weather_alias_follows_stale_registry_cleanup(tmp_path, monk
     registry.write_text(re.sub(r"(?ms)^Precipitation: 10%_24HR\n.*?^End:", "", registry.read_text()))
     runs.write_text(original)
     assert model.verify()
+
+
+@pytest.mark.parametrize("damage", [False, True])
+def test_legacy_clone_keeps_other_run_checks(tmp_path, monkeypatch, damage):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    prj = _batch_project(tmp_path, shared=False)
+    path = prj.project_folder / "tenk.run"
+    original = path.read_text()
+    # Earlier clone_run stopped at the results manager's nested terminator.
+    clone = original.replace("Run: " + TENK, "Run: Copy").rstrip().removesuffix("End:")
+    assert clone.rstrip().endswith("Time Series Results Manager End:")
+    path.write_text(original + "\n" + clone)
+
+    def finish(folder, names):
+        if damage:
+            path.write_text(clone)
+
+    sessions = _fake_hms(monkeypatch, {TENK: TENK_FINISHED}, finish)
+    assert HmsCmdr.compute_run(TENK, hms_object=prj) is (not damage)
+    assert sessions == [[TENK]]
+
+
+def test_newly_missing_run_terminator_fails(tmp_path, monkeypatch):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    folder = _batch_project(tmp_path, shared=False).project_folder
+    model = guard._ModelFiles()
+    model.capture(folder, [TENK])
+    path = folder / "tenk.run"
+    path.write_text(path.read_text().rstrip().removesuffix("End:"))
+    assert not model.verify()
+
+
+def test_shared_batch_allows_met_cleanup_after_registry_pruning(tmp_path, monkeypatch):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    prj = _batch_project(tmp_path, shared=True)
+
+    def cleanup(folder, names):
+        if names == [TENK]:
+            registry = folder / "A1000000.hms"
+            registry.write_text(re.sub(r"(?ms)^Basin: (?!A100_1PCT\n).*?^End:", "", registry.read_text()))
+        else:
+            met = folder / "1__24HR.met"
+            text = met.read_text().partition("Subbasin: A120D2")[0]
+            met.write_text(re.sub(r"(?m)^ +Use Basin Model: (?!A100_1PCT$).*", "", text))
+
+    sessions = _fake_hms(monkeypatch, {TENK: TENK_FINISHED, FUTURE: CASTRO_FUTURE_FINISHED}, cleanup)
+    assert HmsCmdr.compute_batch([TENK, FUTURE], hms_object=prj) == {TENK: True, FUTURE: True}
+    assert sessions == [[TENK], [FUTURE]]

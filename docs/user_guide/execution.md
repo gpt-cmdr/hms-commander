@@ -84,12 +84,16 @@ After the run, all of these must hold:
   drop the legacy `ProjectSettings` section. HEC-HMS 4.x can remove
   meteorologic subbasins associated only with discarded basin models. The check allows renamed weather sections, migration of snow
   parameters in 4.10, and cleanup of missing or empty registry targets and
-  unrequested runs with obsolete basin references. Method parameter sections
+  unrequested runs with obsolete basin, meteorologic or control references. Method parameter sections
   are counted by type because conversions can rename the method.
 
 If HMS Commander cannot read the project file, it stops before launching HEC-HMS.
 An empty or unclosed component identified as an input to a requested run also
-blocks launch. A batch checks all requested run definitions from the first session onward.
+blocks launch. One exception supports runs cloned by older HMS Commander
+versions. If a run already ends at `Time Series Results Manager End:` without
+its outer `End:`, the check logs a warning and inventories the run in memory.
+It still rejects a newly missing terminator or a lost run. A batch checks all
+requested run definitions from the first session onward.
 If a file disappears, becomes empty or loses sections, start again from a verified
 copy. Reusing the damaged folder can make a later check accept a shortened
 file as its starting point. The check briefly retries incomplete reads during
