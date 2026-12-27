@@ -722,10 +722,21 @@ def event(text):
 
 def fake_execute_script(script_content, hms_exe_path, working_dir=None, **kwargs):
     event("exec-start")
-    time.sleep(hold)
+    if mode == "hold-until-B":
+        # Include interpreter startup in the test watchdog, not the lock race.
+        deadline = time.monotonic() + 45
+        while not any(line.startswith("result-") and line.endswith(" B")
+                      for line in events.read_text().splitlines()):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("B did not finish while A held the lock")
+            time.sleep(0.05)
+        mode_write = True
+    else:
+        time.sleep(hold)
+        mode_write = mode == "write"
     if mode == "crash":
         os._exit(3)                      # dies holding the lock, log moved aside
-    if mode == "write":
+    if mode_write:
         log, dss, _ = HmsCmdr._run_output_files(working_dir, run)
         log.write_bytes(Path(log_src).read_bytes())
         dss.write_bytes(f"results of {label}".encode())
@@ -802,7 +813,7 @@ def test_overlapping_computes_of_the_same_run_are_serialized(project, tmp_path):
 def test_independent_runs_in_one_project_are_not_serialized(project, tmp_path):
     """Jan 96 storm and Future have their own log and DSS files."""
     events = tmp_path / "events.txt"
-    a = _child(tmp_path, project, TENK, "A", "write", 2.0, events, log_src=TENK_FINISHED)
+    a = _child(tmp_path, project, TENK, "A", "hold-until-B", 0, events, log_src=TENK_FINISHED)
     _wait_for(events, "exec-start A")
     b = _child(tmp_path, project, FUTURE, "B", "write", 0.2, events, log_src=CASTRO_FUTURE_FINISHED)
     for proc in (a, b):
@@ -828,11 +839,12 @@ def test_two_runs_sharing_a_log_are_serialized(shared_project, tmp_path):
 
 def test_waiting_longer_than_the_timeout_fails_clearly(project, tmp_path):
     events = tmp_path / "events.txt"
-    a = _child(tmp_path, project, TENK, "A", "write", 4.0, events)
+    a = _child(tmp_path, project, TENK, "A", "hold-until-B", 0, events)
     _wait_for(events, "exec-start A")
     b = _child(tmp_path, project, TENK, "B", "write", 0.0, events, timeout=1)
     out, err = b.communicate(timeout=120)
-    a.communicate(timeout=120)
+    _, a_err = a.communicate(timeout=120)
+    assert a.returncode == 0, a_err
     assert "result-timeout B" in _events(events)
     assert "exec-start B" not in _events(events)
     assert "Timed out waiting for another compute" in err and f'"pid": {_pid(events, "A")}' in err
@@ -1638,3 +1650,107 @@ def test_weather_section_migrations(tmp_path, monkeypatch, version, keep_snow, o
     model.capture(folder, [TENK])
     met.write_text(original.replace("4.8", version).replace("-Wave", "wave") + (snow if keep_snow else ""))
     assert model.verify() is ok
+
+
+@pytest.mark.parametrize("version,ok", [("3.3", False), ("3.4", True), ("3.5", True)])
+def test_legacy_settings_removal(tmp_path, monkeypatch, version, ok):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    project = tmp_path / "A1000000.hms"
+    text = (PROJECT_33 / project.name).read_text()
+    project.write_text(text)
+    model = guard._ModelFiles()
+    model.capture(tmp_path, [])
+    project.write_text(re.sub(r"(?ms)^ProjectSettings:.*?^End:", "", text.replace("Version: 3.3", f"Version: {version}")))
+    assert model.verify() is ok
+
+
+def test_storm_method_rename_preserves_section_count(tmp_path, monkeypatch):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    folder = _batch_project(tmp_path, shared=False).project_folder
+    met = folder / "1__24HR.met"
+    header = "Meteorology: Storm\n     Version: 4.2\nEnd:\n"
+    met.write_text(header + "Precip Method Parameters: SCS Storm\nEnd:\n")
+    model = guard._ModelFiles()
+    model.capture(folder, [TENK])
+    header = header.replace("4.2", "4.13")
+    met.write_text(header + "Precip Method Parameters: Hypothetical Storm\nEnd:\n")
+    assert model.verify()
+    met.write_text(header)
+    assert not model.verify()
+
+
+def test_renamed_project_keeps_original_paired_data(tmp_path, monkeypatch):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    shutil.copyfile(PROJECT_33 / "A1000000.hms", tmp_path / "renamed.hms")
+    data = tmp_path / "A1000000.pdata"
+    shutil.copyfile(PROJECT_33 / data.name, data)
+    model = guard._ModelFiles()
+    model.capture(tmp_path, [])
+    data.write_bytes(b"")
+    assert not model.verify()
+
+
+def test_rewriting_basin_is_not_a_stale_reference(tmp_path, monkeypatch):
+    from hms_commander import _model_integrity as guard
+
+    folder = _batch_project(tmp_path, shared=False).project_folder
+    basin = folder / "A100_1PCT.basin"
+    original = basin.read_bytes()
+    basin.write_bytes(b"")
+    monkeypatch.setattr(guard.time, "sleep", lambda _: basin.write_bytes(original))
+    model = guard._ModelFiles()
+    model.capture(folder, [TENK])
+    registry = folder / "A1000000.hms"
+    assert ("basin", "a100_1pct") in model.before[registry]
+
+
+def test_incomplete_requested_met_blocks_compute(tmp_path, monkeypatch):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    prj = _batch_project(tmp_path, shared=False)
+    met = prj.project_folder / "1__24HR.met"
+    met.write_bytes(met.read_bytes().rstrip()[:-1])
+    sessions = _fake_hms(monkeypatch, {})
+    assert not HmsCmdr.compute_run("1%(100YR)RUN", hms_object=prj)
+    assert sessions == []
+
+
+@pytest.mark.parametrize("prune", [False, True])
+def test_met_cleanup_requires_removal_of_stale_links(tmp_path, monkeypatch, prune):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    prj = _batch_project(tmp_path, shared=False)
+    folder = prj.project_folder
+    model = guard._ModelFiles()
+    model.capture(folder, ["1%(100YR)RUN"])
+    met = folder / "1__24HR.met"
+    text = met.read_text().partition("Subbasin: A120D2")[0]
+    if prune:
+        registry = folder / "A1000000.hms"
+        registry.write_text(re.sub(r"(?ms)^Basin: (?!A100_1PCT\n).*?^End:", "", registry.read_text()))
+        text = re.sub(r"(?m)^ +Use Basin Model: (?!A100_1PCT$).*", "", text)
+    met.write_text(text)
+    assert model.verify() is prune
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_only_unrequested_orphan_run_can_disappear(tmp_path, monkeypatch, requested):
+    from hms_commander import _model_integrity as guard
+
+    monkeypatch.setattr(guard, "_SETTLE_SECONDS", 0)
+    folder = _batch_project(tmp_path, shared=False).project_folder
+    path = folder / "A1000000.run"
+    original = path.read_text()
+    path.write_text(original + "\nRun: Old plan\n     Basin: Retired_basin\nEnd:\n")
+    model = guard._ModelFiles()
+    model.capture(folder, ["Old plan"] if requested else [TENK])
+    path.write_text(original)
+    assert model.verify() is (not requested)

@@ -47,7 +47,9 @@ def _sections(text: str) -> Counter[tuple[str, str]]:
             name = name.strip().casefold()
         elif not line[0].isspace() and line.rstrip().casefold() in ("end:", f"end {header}:"):
             # Computation Point and Zone Configuration have named terminators.
-            blocks[_RENAMED.get(header, header), name] += 1
+            kind = _RENAMED.get(header, header)
+            # HMS names these after the current method and has renamed methods, so only the kind is stable.
+            blocks[kind, "" if kind.endswith(" method parameters") else name] += 1
             header = None
     return blocks if header is None else Counter()
 
@@ -80,7 +82,7 @@ def _lost(
     if not lost or not current:
         return lost
     version = _version(text)
-    if suffix == ".hms" and legacy_project and version[:1] == (4,):
+    if suffix == ".hms" and legacy_project and version >= (3, 4):
         lost.pop(("projectsettings", ""), None)
     if suffix == ".met" and version[:1] == (4,):
         # 4.x keeps only the Subbasin blocks of linked basin models. The links are in
@@ -93,9 +95,16 @@ def _lost(
     return lost
 
 
+def _run_refs(attrs: dict[str, str]) -> set[tuple[str, str]]:
+    return {(_RENAMED.get(k.casefold(), k.casefold()), v.strip().casefold())
+            for k, v in attrs.items() if k.casefold() in ("basin", "precip", "control")}
+
+
 def _component_paths(project: Path, text: str) -> set[Path]:
     """Follow the registry and the project stem, even in a renamed working copy."""
-    paths = {project.with_suffix(ext) for ext in (".run", ".gage", ".pdata", ".grid")}
+    title = re.search(r"^Project:[ \t]*(.+?)[ \t]*$", text, re.MULTILINE)
+    stems = {project.stem} | ({re.sub(r"[^A-Za-z0-9_+.]", "_", title[1])} if title else set())
+    paths = {project.with_name(stem + ext) for stem in stems for ext in (".run", ".gage", ".pdata", ".grid")}
     # Older projects also use flat entries, for example "Met File: storm.met".
     names = re.findall(
         r"^[ \t]*(?:Basin|Precipitation|Meteorology|Meteorologic Model|Met|Control"
@@ -120,6 +129,7 @@ class _ModelFiles:
     before: dict[Path, Counter[tuple[str, str]]] = field(default_factory=dict)
     intact: bool = True
     legacy_project: bool = False
+    met_cleanup: dict[Path, tuple[set, set]] = field(default_factory=dict)
     versions: dict[Path, tuple[int, ...]] = field(default_factory=dict)
     stale_runs: dict[Path, dict[str, set]] = field(default_factory=dict)
 
@@ -127,6 +137,9 @@ class _ModelFiles:
         project = next(folder.glob("*.hms"), None)
         if project is None:
             return
+        self.met_cleanup.clear()
+        basins, links, registered = {}, {}, {}
+        required = set()
         deadline = time.monotonic() + _SETTLE_SECONDS
         stale = set()
         try:
@@ -141,15 +154,18 @@ class _ModelFiles:
                 file = attrs.get("Filename") or attrs.get("FileName")
                 if file and kind.casefold() in ("basin", "precipitation", "meteorology", "met", "control"):
                     file = project.parent / file.strip().replace("\\", "/")
+                    kind = kind.casefold()
+                    key = (_RENAMED.get(kind, kind), name.casefold())
+                    registered[key] = file
                     try:
-                        empty = file.stat().st_size == 0
+                        empty = file.stat().st_size == 0 and not _settled(file, str.strip, deadline)
                     except FileNotFoundError:
                         empty = True
                     except OSError:
                         continue
+                    if not empty and kind.casefold() == "basin":
+                        basins[name.strip().casefold()] = file
                     if empty:
-                        kind = kind.strip().casefold()
-                        key = (_RENAMED.get(kind, kind), name.strip().casefold())
                         stale.add(key)
                         blocks.pop(key, None)
             self.before[project] = blocks
@@ -168,6 +184,9 @@ class _ModelFiles:
                 continue
             if found := pending.intersection(runs):
                 paths.add(path)
+                required.add(path)
+                for name in found:
+                    required.update(registered[k] for k in _run_refs(runs[name]) if k in registered)
                 pending -= found
         for path in paths:
             try:
@@ -182,19 +201,41 @@ class _ModelFiles:
                 self.before[path] = blocks
                 if path.suffix.lower() == ".met":
                     self.versions[path] = _version(content)
-                if stale and path.suffix.lower() == ".run":
+                    links[path] = [n.strip().casefold() for n in re.findall(
+                        r"^\s*Use Basin Model:(.*)$", content, re.MULTILINE | re.IGNORECASE)]
+                if registered and path.suffix.lower() == ".run":
                     self.stale_runs[path] = {}
                     requested = {n.casefold() for n in run_names}
                     for name, attrs in HmsFileParser.parse_blocks(content, "Run").items():
                         if name.casefold() in requested:
                             continue
-                        refs = {(_RENAMED.get(k.casefold(), k.casefold()), v.casefold())
-                                for k, v in attrs.items()}
-                        if refs & stale:
-                            self.stale_runs[path][name.casefold()] = refs & stale
+                        refs = _run_refs(attrs)
+                        broken = refs & stale
+                        # HMS can discard an orphan plan on open. Require a
+                        # populated basin registry before inferring an orphan.
+                        if basins:
+                            broken.update(k for k in refs if k[0] == "basin" and k not in registered)
+                        if broken:
+                            self.stale_runs[path][name.casefold()] = broken
+            elif path in required:
+                self.intact = False
+                logger.error("Requested run uses an empty or incomplete file: %s", path)
             else:
                 logger.warning("%s is empty or has an unclosed section, so it is not checked "
                                "after compute.", path)
+
+        for path, names in links.items():
+            linked = [basins[n] for n in names if n in basins]
+            # Ignore only references unique to a known stale basin.
+            if not any(("basin", n) in stale for n in names):
+                continue
+            if linked and all(b in self.before for b in linked) and all(
+                ("basin", n) in registered for n in names
+            ):
+                kept = {k for b in linked for k in self.before[b] if k[0] == "subbasin"}
+                obsolete = {("basin", n) for n in names} & stale
+                unused = {k for k in self.before[path] if k[0] == "subbasin" and k not in kept}
+                self.met_cleanup[path] = obsolete, unused
 
     def verify(self) -> bool:
         """A truncated prefix can end with a valid End: and still lose whole blocks."""
@@ -209,10 +250,21 @@ class _ModelFiles:
                     if refs.difference(registry):
                         expected.pop(("run", name), None)
 
-            def complete(text):
+            def inspect(text):
                 current = _sections(text)
                 missing = _lost(path.suffix.lower(), expected, current, text,
                                 self.legacy_project, self.versions.get(path, ()))
+                if current and missing and path in self.met_cleanup:
+                    obsolete, unused = self.met_cleanup[path]
+                    links = {("basin", n.strip().casefold()) for n in re.findall(
+                        r"^\s*Use Basin Model:(.*)$", text, re.MULTILINE | re.IGNORECASE)}
+                    if obsolete.isdisjoint(registry) and obsolete.isdisjoint(links):
+                        for key in unused:
+                            missing.pop(key, None)
+                return current, missing
+
+            def complete(text):
+                current, missing = inspect(text)
                 return current and not missing
 
             try:
@@ -220,11 +272,9 @@ class _ModelFiles:
             except OSError as exc:
                 problem = f"missing or unreadable ({exc})"
             else:
-                current = _sections(text)
+                current, missing = inspect(text)
                 if path.suffix.lower() == ".hms":
                     registry = current
-                missing = _lost(path.suffix.lower(), expected, current, text,
-                                self.legacy_project, self.versions.get(path, ()))
                 if current and not missing:
                     continue
                 names = ", ".join(f"{k}: {n}".strip() for k, n in list(missing)[:5])

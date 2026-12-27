@@ -80,14 +80,16 @@ After the run, all of these must hold:
   and retain those sections. HMS Commander checks the `.hms` file, registered
   basin models, meteorologic models and control specifications, run definitions,
   and the project's `.gage`, `.pdata` and `.grid` files. A version conversion can
-  change file sizes, section order and parameter values. A 3.x to 4.x conversion
-  may also remove the `ProjectSettings` section and unlinked meteorologic
-  subbasins. The check allows renamed weather sections, migration of snow
+  change file sizes, section order and parameter values. HEC-HMS 3.4 and later can
+  drop the legacy `ProjectSettings` section. HEC-HMS 4.x can remove
+  meteorologic subbasins associated only with discarded basin models. The check allows renamed weather sections, migration of snow
   parameters in 4.10, and cleanup of missing or empty registry targets and
-  their unrequested runs.
+  unrequested runs with obsolete basin references. Method parameter sections
+  are counted by type because conversions can rename the method.
 
 If HMS Commander cannot read the project file, it stops before launching HEC-HMS.
-A batch checks all requested run definitions from the first session onward.
+An empty or unclosed component identified as an input to a requested run also
+blocks launch. A batch checks all requested run definitions from the first session onward.
 If a file disappears, becomes empty or loses sections, start again from a verified
 copy. Reusing the damaged folder can make a later check accept a shortened
 file as its starting point. The check briefly retries incomplete reads during
