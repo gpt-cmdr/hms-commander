@@ -50,7 +50,7 @@ from hms_commander import HmsBasin
 
 # Create modified basin
 HmsBasin.clone_basin(
-    template="Original_Basin",
+    template_basin="Original_Basin",
     new_name="Calibrated_Basin",
     description="Calibrated parameters from 2020 storm event"
 )
@@ -70,7 +70,7 @@ from hms_commander import HmsMet
 
 # Clone and update precipitation
 HmsMet.clone_met(
-    template="TP40_Met",
+    template_met="TP40_Met",
     new_name="Atlas14_Met",
     description="Updated with NOAA Atlas 14 precipitation depths"
 )
@@ -98,45 +98,44 @@ HmsRun.clone_run(
 
 ## Complete QAQC Workflow
 
+Initialize a working project with the names below and project-relative log
+and DSS paths. Keep a dedicated copy for each run so the comparison reads
+the verified outputs. Parallel worker folders can be reused for later runs.
+
 ```python
-# 1. Clone basin for parameter modifications
-HmsBasin.clone_basin(
-    template="Existing_Basin",
-    new_name="Test_Basin"
-)
+from pathlib import Path
+from tempfile import mkdtemp
+from hms_commander import HmsBasin, HmsCmdr, HmsMet, HmsResults, HmsRun
 
-# 2. Modify clone (original untouched)
-HmsBasin.set_loss_parameters(
-    "Test_Basin.basin",
-    "Sub1",
-    curve_number=80
-)
-
-# 3. Clone met for updated precipitation
-HmsMet.clone_met(
-    template="Existing_Met",
-    new_name="Test_Met"
-)
-
-# 4. Create comparison run
+basin = HmsBasin.clone_basin(template_basin="Existing_Basin", new_name="Test_Basin")
+HmsBasin.set_loss_parameters(basin, "Sub1", curve_number=80)
+HmsMet.clone_met(template_met="Existing_Met", new_name="Test_Met")
 HmsRun.clone_run(
     source_run="Baseline",
     new_run_name="Test",
     new_basin="Test_Basin",
     new_met="Test_Met",
-    output_dss="test_results.dss"
+    output_dss="test_results.dss",
 )
 
-# 5. Execute both runs
-from hms_commander import HmsCmdr
-HmsCmdr.compute_parallel(["Baseline", "Test"])
+root = Path(mkdtemp(prefix="hms-comparison-"))
+print(f"Project copies and results retained in {root}")
+outputs = []
+for name in ("Baseline", "Test"):
+    folder = root / name
+    config = HmsRun.get_dss_config(name)
+    for field in ("log_file", "dss_file"):
+        path = Path(config[field])
+        if path.anchor or ".." in path.parts or not path.parts:
+            raise ValueError(f"Use a relative {field} inside the project for {name}")
+    if not HmsCmdr.compute_run(name, dest_folder=folder):
+        raise RuntimeError(f"Verification failed for {name}. Check {folder}")
+    outputs.append(folder / config["dss_file"])
 
-# 6. Compare results
-from hms_commander import HmsResults
-comparison = HmsResults.compare_runs(
-    dss_files=["baseline_results.dss", "test_results.dss"],
-    element="Outlet"
-)
+comparison = HmsResults.compare_runs(dss_files=outputs, element_name="Outlet")
+expected = {f"{path.stem}_{name}" for path, name in zip(outputs, ("Baseline", "Test"))}
+if {key.casefold() for key in comparison.columns} != {key.casefold() for key in expected}:
+    raise ValueError("Expected one outlet flow series per run. Check the DSS records.")
 print(comparison)
 ```
 
@@ -155,15 +154,15 @@ sequenceDiagram
     Engineer->>HmsCmdr: modify Updated_Basin parameters
     Engineer->>HmsCmdr: clone_run("Baseline", "Comparison")
 
-    Engineer->>HmsCmdr: compute_parallel(["Baseline", "Comparison"])
-    HmsCmdr->>HmsCmdr: Execute both runs
-    HmsCmdr-->>Engineer: Both complete
+    Engineer->>HmsCmdr: compute_run for each dedicated copy
+    HmsCmdr->>HmsCmdr: Verify each run and its project files
+    HmsCmdr-->>Engineer: Continue only if both succeeded
 
     Engineer->>HMS_GUI: Open HEC-HMS
     HMS_GUI-->>Engineer: View side-by-side models
 
-    Engineer->>HmsResults: compare_runs([baseline.dss, updated.dss])
-    HmsResults-->>Engineer: Comparison report with verdict
+    Engineer->>HmsResults: compare_runs using both verified copies
+    HmsResults-->>Engineer: Outlet flow time series
 
     Engineer->>Engineer: Review and approve
 
@@ -245,7 +244,7 @@ same clone name.
 # Clone for multiple CN values
 for cn in [70, 75, 80, 85, 90]:
     HmsBasin.clone_basin(
-        template="Base",
+        template_basin="Base",
         new_name=f"CN_{cn}"
     )
     HmsBasin.set_loss_parameters(f"CN_{cn}.basin", "Sub1", curve_number=cn)
@@ -256,7 +255,7 @@ for cn in [70, 75, 80, 85, 90]:
 ```python
 # Clone for calibration attempts
 HmsBasin.clone_basin(
-    template="PreCalibration",
+    template_basin="PreCalibration",
     new_name="Calibration_v1"
 )
 ```
@@ -267,7 +266,7 @@ HmsBasin.clone_basin(
 # Clone control for different events
 for event in ["2018_Storm", "2019_Storm", "2020_Storm"]:
     HmsControl.clone_control(
-        template="Base_Control",
+        template_control="Base_Control",
         new_name=event
     )
 ```

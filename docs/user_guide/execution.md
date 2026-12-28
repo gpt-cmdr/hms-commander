@@ -36,6 +36,10 @@ flowchart TD
 
 ### Single Run
 
+Keep the original project unchanged. Compute on a disposable copy and check that
+input and output paths resolve inside that copy. HEC-HMS can rewrite project
+files even with `save_project=False`, which only omits the explicit save request.
+
 ```python
 from hms_commander import HmsCmdr
 
@@ -72,6 +76,38 @@ After the run, all of these must hold:
   `NOTE 15301` of any run. It has `NOTE 15302` ("Finished computing simulation run")
   for this run, no `ERROR` line and no `WARNING 15303` ("Aborted run").
 - The results DSS file is new, or its size, modification time or hash changed.
+- Project text files that had complete sections before launch remain readable
+  and retain those sections. HMS Commander checks the `.hms` file, registered
+  basin models, meteorologic models and control specifications, run definitions,
+  and the project's `.gage`, `.pdata` and `.grid` files. A version conversion can
+  change file sizes, section order and parameter values. HEC-HMS 3.4 and later can
+  drop the legacy `ProjectSettings` section. HEC-HMS 4.x can remove
+  meteorologic subbasins associated only with discarded basin models. The check allows renamed weather sections, migration of snow
+  parameters in 4.10, and cleanup of missing or empty registry targets and
+  unrequested runs with obsolete basin, meteorologic or control references.
+  For references that were never registered, only HEC-HMS 4.1 through 4.10
+  may drop the unrequested run without failing verification. Method parameter sections
+  are counted by type because conversions can rename the method.
+
+If HMS Commander cannot read the project file, it stops before launching HEC-HMS.
+An empty or unclosed component identified as an input to a requested run also
+blocks launch. One exception supports runs cloned by older HMS Commander
+versions. If the **last** run already ends at `Time Series Results Manager End:` without
+its outer `End:`, the check logs a warning and inventories the run in memory.
+`HmsRun.clone_run` closes that final block before appending a new run.
+If another run already follows the incomplete block, HEC-HMS can discard it.
+Restore the missing outer `End:` before the next `Run:` from a verified copy
+before computing or cloning. The check still rejects a newly missing terminator
+or a lost run. A batch checks all
+requested run definitions from the first session onward.
+If a file disappears, becomes empty or loses sections, start again from a verified
+copy. Reusing the damaged folder can make a later check accept a shortened
+file as its starting point. The check briefly retries incomplete reads during
+concurrent writes. Use separate copies to avoid overlapping project rewrites.
+`compute_batch()` stops using that project and reports `False` for every run
+in the batch. Parallel runs use separate copies. This check does not restore files,
+verify individual parameter values or confirm that specific DSS records exist.
+Direct calls to `HmsJython.execute_script()` bypass the check.
 
 Nothing is compared with the clock. A file server whose clock differs from the
 computer running HMS Commander does not change the result. A results DSS file that
@@ -118,9 +154,13 @@ compute can't write those files in between and have its result credited to this 
 A copied `dest_folder`, and each `compute_parallel()` worker folder, are locked the
 same way while they are filled and computed.
 
-- **Independent runs are not held up.** Runs that write their own log and DSS files
-  compute at the same time, even in one project folder. Runs that share a log or DSS
-  file take turns.
+- **Use one writer per project copy for reliable verification.** Runs sharing a
+  log or DSS file take turns. Distinct outputs allow simultaneous execution,
+  but HEC-HMS can rewrite shared project components during another run's
+  verification. A partial write can fail that run or its entire batch.
+  Use `compute_parallel()` or separate `dest_folder` copies for concurrent
+  work. Keep the source unchanged while copying and use relative output paths
+  inside each copy. Run same-folder jobs sequentially.
 - **One time budget.** `timeout` (or `timeout_per_run` for `compute_parallel()`)
   covers both waiting for another compute on the same files and running HEC-HMS.
   HEC-HMS gets only the time left after any wait; in `compute_batch()` every wait

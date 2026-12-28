@@ -27,6 +27,7 @@ from .LoggingConfig import get_logger
 from .Decorators import log_call
 from .HmsJython import HmsJython
 from ._constants import DEFAULT_EXECUTION_TIMEOUT
+from ._model_integrity import _ModelFiles
 from ._run_lock import OutputLock, move_no_replace, remaining
 
 logger = get_logger(__name__)
@@ -68,6 +69,13 @@ _DSS_HASH_LIMIT_BYTES = 512 * 1024 * 1024
 _LOG_BACKUP_INFIX = ".hms-commander-prev-"
 
 
+def _engine_version(executable):
+    if not executable:
+        return ()
+    path = Path(executable)
+    return HmsJython._get_hms_version(path.parent if path.is_file() else path)
+
+
 class HmsCmdr:
     """
     HEC-HMS simulation execution - mirrors RasCmdr pattern.
@@ -106,7 +114,8 @@ class HmsCmdr:
             timeout: Seconds for the whole call: waiting for another compute
                 on the same ``dest_folder`` or output files, and running HEC-HMS
                 (which gets only the time left after any wait)
-            save_project: Whether to save project after computation
+            save_project: Request an explicit save after computation. HEC-HMS
+                can rewrite project files even when this is False.
             max_memory: Maximum JVM heap size (default: "4G")
                        Examples: "4G", "8G", "16G" for large models
             initial_memory: Initial JVM heap size (default: "128M")
@@ -133,6 +142,8 @@ class HmsCmdr:
               ERROR line and no "Aborted run" warning (WARNING 15303);
             - the results DSS file is new, or its size, modification time or
               content hash changed.
+            - initially complete project text files retain their sections
+              after HEC-HMS exits.
 
             Nothing is compared with the clock. If the run, its ``Log File:``
             or its ``DSS File:`` entry cannot be found, the run cannot be
@@ -154,6 +165,11 @@ class HmsCmdr:
                 left after any wait.
 
         Note:
+            Compute on a disposable copy. Before using ``dest_folder``,
+            check that relative paths stay inside the project and that
+            absolute paths cannot direct writes to the original files.
+            The section check cannot detect every change or restore files.
+
             Without ``hms_exe_path``, the HEC-HMS version is chosen from the
             project's ``.hms`` file ``Version:`` line; see
             :meth:`HmsJython.find_hms_executable`.
@@ -413,6 +429,8 @@ class HmsCmdr:
             run's section in one session, so each run is computed in its own
             HEC-HMS session, in the given order, and verified before the next
             starts. ``timeout`` then covers all of these sessions together.
+            If a session leaves a project file incomplete, the batch stops
+            and reports False for every run in that project.
             Runs that share a ``DSS File:`` cannot tell from the DSS file
             which of them wrote it, so the log decides.
 
@@ -447,6 +465,7 @@ class HmsCmdr:
         deadline = time.monotonic() + timeout
         shared = HmsCmdr._shared_log_runs(project_folder, run_names)
         results: Dict[str, bool] = {}
+        model = _ModelFiles()
 
         if shared:
             # HEC-HMS rewrites a run log for every run it computes, so in one
@@ -480,7 +499,12 @@ class HmsCmdr:
                     initial_memory=initial_memory,
                     additional_java_opts=additional_java_opts,
                     deadline=deadline,
+                    model=model,
+                    batch_runs=run_names,
                 )
+                if not model.intact:
+                    results = dict.fromkeys(run_names, False)
+                    break
                 results[run_name] = verified
         else:
             # Generate batch script
@@ -495,6 +519,10 @@ class HmsCmdr:
             for name in run_names:
                 outputs.extend(HmsCmdr._run_output_files(project_folder, name)[:2])
             with OutputLock(outputs, deadline, purpose=f"batch in {Path(project_folder).name}"):
+                model.capture(Path(project_folder), run_names,
+                              engine_version=_engine_version(hms_obj.hms_exe_path))
+                if not model.intact:
+                    return dict.fromkeys(run_names, False)
                 snapshots = {
                     name: HmsCmdr._snapshot_run(project_folder, name)
                     for name in run_names
@@ -519,6 +547,7 @@ class HmsCmdr:
                         initial_memory=initial_memory,
                         additional_java_opts=additional_java_opts
                     )
+                    intact = model.verify()
                 except BaseException:
                     for snapshot in snapshots.values():
                         HmsCmdr._release_snapshot(snapshot)
@@ -536,7 +565,7 @@ class HmsCmdr:
                             status = False
 
                     # Confirm each run from its own run log and results DSS
-                    results[run_name] = HmsCmdr._verify_run(status, snapshots[run_name])
+                    results[run_name] = HmsCmdr._verify_run(status, snapshots[run_name]) and intact
 
         # Summary
         successful = sum(1 for s in results.values() if s)
@@ -823,6 +852,8 @@ class HmsCmdr:
         initial_memory: str = None,
         additional_java_opts: Optional[List[str]] = None,
         deadline: Optional[float] = None,
+        model: Optional[_ModelFiles] = None,
+        batch_runs: Optional[List[str]] = None,
     ) -> Tuple[bool, str, str]:
         """
         Lock one run's outputs, snapshot them, execute ``script`` in
@@ -851,6 +882,13 @@ class HmsCmdr:
         log_path, dss_path, _ = HmsCmdr._run_output_files(project_folder, run_name)
         with OutputLock([log_path, dss_path], deadline,
                         purpose=f"run '{run_name}' in {Path(project_folder).name}"):
+            if model is None:
+                model = _ModelFiles()
+            # A session can rewrite definitions belonging to later runs too.
+            model.capture(Path(project_folder), batch_runs or [run_name],
+                          engine_version=_engine_version(hms_exe_path))
+            if not model.intact:
+                return False, "", "Unable to inventory the project before compute."
             snapshot = HmsCmdr._snapshot_run(project_folder, run_name)
             run_budget = remaining(deadline)
             if run_budget <= 0:
@@ -869,10 +907,11 @@ class HmsCmdr:
                     initial_memory=initial_memory,
                     additional_java_opts=additional_java_opts,
                 )
+                intact = model.verify()
             except BaseException:
                 HmsCmdr._release_snapshot(snapshot)
                 raise
-            return HmsCmdr._verify_run(success, snapshot, stdout), stdout, stderr
+            return HmsCmdr._verify_run(success, snapshot, stdout) and intact, stdout, stderr
 
     @staticmethod
     def _file_state(path: Optional[Path], hash_limit: int) -> Dict[str, Any]:
@@ -1133,7 +1172,7 @@ class HmsCmdr:
         if not dss_changed:
             return fail(f"the results DSS file {dss_path.name} was not changed by this run")
 
-        logger.debug(f"Run '{run_name}' verified: {reason}; log {log_path.name}")
+        logger.debug(f"Verified outputs for run '{run_name}' ({reason}, log {log_path.name})")
         return True
 
     @staticmethod
