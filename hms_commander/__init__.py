@@ -91,6 +91,8 @@ from .HmsCmdr import HmsCmdr
 # DSS and Results (Phase 4)
 from .dss import HmsDss, HmsDssGrid, DssCore
 from .HmsResults import HmsResults
+from .HmsCalibration import HmsCalibration
+from .HmsOptimization import HmsOptimization
 
 # Utilities
 from .HmsUtils import HmsUtils
@@ -157,6 +159,8 @@ __all__ = [
     "HmsDss",
     "HmsDssGrid",
     "HmsResults",
+    "HmsCalibration",
+    "HmsOptimization",
     # GIS Operations
     "HmsGeo",
     "HmsSqlite",
