@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
 ### ⚠️ Behaviour change: the native DSS engine is the default backend
 
 - **With `HmsDss.backend` and `HMS_COMMANDER_DSS_BACKEND` unset, DSS reads and writes now

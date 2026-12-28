@@ -31,7 +31,7 @@ the engineering record. It inventories a project into pandas tables
 [@mckinney2010], reads and edits basin, meteorologic, control, gage, and run
 files through static methods, generates design-storm hyetographs, executes
 HEC-HMS headlessly through its Jython scripting interface, and returns
-hydrographs and peak-flow summaries from HEC-DSS output. Version 0.7.0
+hydrographs and peak-flow summaries from HEC-DSS output. Version 0.8.0
 requires Python 3.11.5 or later. Every automated change can still be opened
 and reviewed in the HEC-HMS desktop interface. Model selection, parameter
 suitability, and interpretation remain the responsibility of a qualified
@@ -117,9 +117,9 @@ imports.
 
 # Quality control, testing, and reproducibility
 
-The repository contains 48 pytest modules with 855 test functions (expanding to
-1,475 parametrized test cases when all optional extras are installed, of which
-1,349 run offline; optional-dependency modules skip automatically when extras
+The repository contains 52 pytest modules with 982 test functions (expanding to
+2,142 parametrized test cases when all optional extras are installed, of which
+2,014 run offline; optional-dependency modules skip automatically when extras
 such as native DSS or geospatial packages are absent). Markers separate offline
 cases from opt-in tiers that need HEC-HMS, Java, or network access. The
 `Tests` workflow (`.github/workflows/tests.yml`) runs the offline cases on
